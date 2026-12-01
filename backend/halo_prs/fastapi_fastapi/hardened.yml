@@ -1,0 +1,57 @@
+name: Test and Deploy
+
+on:
+  push:
+    branches: [master]
+  pull_request_target:
+    branches: [master]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e5828693b396e2c2eb9 # v3
+        with:
+          # SECURITY_TODO: pull_request_target + PR head checkout exposes repo secrets/GITHUB_TOKEN to untrusted PR code
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@39cd14951b08e74b54015e9e001cdefcaf8f8dec # v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -e ".[all,dev,doc,test]"
+
+      - name: Run tests
+        run: bash scripts/test.sh
+
+  publish:
+    needs: test
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e5828693b396e2c2eb9 # v3
+
+      - name: Set up Python
+        uses: actions/setup-python@39cd14951b08e74b54015e9e001cdefcaf8f8dec # v5
+
+      - name: Build package
+        run: pip install build && python -m build
+
+      - name: Configure AWS for artefact upload
+        env:
+          # SECURITY_TODO: Replace static AWS keys with OIDC (`id-token: write` + `role-to-assume`)
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: aws s3 cp dist/ s3://fastapi-releases/ --recursive
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1  # TODO: pin pypa/gh-action-pypi-publish@release/v1 to 40-char commit SHA
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}

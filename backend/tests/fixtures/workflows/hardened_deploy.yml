@@ -1,0 +1,42 @@
+name: Hardened Production Deploy
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+        with:
+          persist-credentials: false
+
+      - name: Local helper step
+        uses: ./actions/local-helper
+
+      - name: Containerized tool step
+        uses: docker://alpine:3.20
+
+      - name: Configure AWS OIDC Credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/hardened-gh-oidc
+          role-session-name: gh-repo_id-${{ github.repository_id }}-org_id-${{ github.repository_owner_id }}
+          aws-region: us-east-1
+
+      - name: Run Checkov IaC policy gate
+        uses: bridgecrewio/checkov-action@2619645238f3c425f45184550681f3802835a123
+        with:
+          directory: infra/terraform
+
+      - name: Run Terraform Apply
+        run: |
+          terraform init
+          terraform apply -auto-approve

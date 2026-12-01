@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e5828693b396e2c2eb9 # v3
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v2  # TODO: pin pnpm/action-setup@v2 to 40-char commit SHA
+        with:
+          version: 8
+
+      - name: Setup Node
+        uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install
+
+      - name: PR branch info
+        run: |
+          # SECURITY_TODO: Script injection risk via ${{ github.head_ref }} -> bind via `env: GH_HEAD_REF` first
+          echo "Building branch: ${{ github.head_ref }}"
+          # SECURITY_TODO: Script injection risk via ${{ github.event.pull_request.title }} -> bind via `env: GH_TITLE` first
+          echo "PR title: ${{ github.event.pull_request.title }}"
+
+      - name: Lint
+        run: pnpm run lint
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@f43a0e5ff2bd294095638e5828693b396e2c2eb9 # v3
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v2  # TODO: pin pnpm/action-setup@v2 to 40-char commit SHA
+        with:
+          version: 8
+
+      - name: Setup Node
+        uses: actions/setup-node@60edb5dd545a775178f52524783378180af0d1f8 # v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Test
+        run: pnpm run test

@@ -1,0 +1,578 @@
+"use client";
+
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useState } from "react";
+import {
+  Ban,
+  ExternalLink,
+  Eye,
+  FileCode2,
+  Search,
+  Sparkles,
+  UserCheck,
+  X,
+} from "lucide-react";
+
+import { useOperatorAuth } from "@/components/AuthProvider";
+import {
+  ScoreBreakdownBar,
+  SeverityBadge,
+  StateBadge,
+  StatusBadge,
+  TierBadge,
+} from "@/components/StatusBadges";
+import {
+  ApiError,
+  fetchOpportunities,
+  fetchOpportunityDetail,
+  generateOutreach,
+  suppressCompany,
+} from "@/lib/api";
+import type {
+  OpportunityDetail,
+  OpportunityListItem,
+  OpportunityState,
+  OpportunityStatus,
+  PriorityTier,
+} from "@/lib/types";
+
+const TIER_OPTIONS: Array<{ value: PriorityTier | ""; label: string }> = [
+  { value: "", label: "All Tiers" },
+  { value: "A", label: "Priority A (>=72)" },
+  { value: "B", label: "Priority B (52-71)" },
+  { value: "C", label: "Priority C (30-51)" },
+  { value: "REJECTED", label: "Rejected" },
+];
+
+const STATE_OPTIONS: Array<OpportunityState | ""> = [
+  "",
+  "ICP_MATCH",
+  "POTENTIAL_SIGNAL",
+  "VERIFIED_TECH_GAP",
+  "COMMERCIAL_TRIGGER",
+  "ACTIVE_SEEKER",
+  "REACHABLE_DECISION_MAKER",
+  "QUALIFIED_OPPORTUNITY",
+];
+
+const STATUS_OPTIONS: Array<OpportunityStatus | ""> = [
+  "",
+  "NEW",
+  "SCORED",
+  "APPROVED",
+  "OUTREACH_SENT",
+  "REPLIED",
+  "CALL_BOOKED",
+  "PROPOSAL_SENT",
+  "WON",
+  "LOST",
+  "DISQUALIFIED",
+];
+
+function OpportunityFeedContent() {
+  const searchParams = useSearchParams();
+  const initialTier = (searchParams.get("priority_tier") as PriorityTier | null) ?? "";
+  const initialSelectedId = searchParams.get("id");
+
+  const { authVersion } = useOperatorAuth();
+  const [tierFilter, setTierFilter] = useState<PriorityTier | "">(initialTier);
+  const [stateFilter, setStateFilter] = useState<OpportunityState | "">("");
+  const [statusFilter, setStatusFilter] = useState<OpportunityStatus | "">("");
+  const [searchTerm, setSearchTerm] = useState("");
+
+  const [items, setItems] = useState<OpportunityListItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [feedError, setFeedError] = useState<string | null>(null);
+
+  const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId);
+  const [detail, setDetail] = useState<OpportunityDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [drawerNotice, setDrawerNotice] = useState<{
+    type: "ok" | "error";
+    text: string;
+  } | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+
+  const loadFeed = useCallback(async () => {
+    setLoading(true);
+    setFeedError(null);
+    try {
+      const res = await fetchOpportunities({
+        priority_tier: tierFilter,
+        state: stateFilter,
+        status: statusFilter,
+        search: searchTerm,
+        limit: 100,
+      });
+      setItems(res.items);
+      setTotal(res.total);
+    } catch (err) {
+      setFeedError(
+        err instanceof ApiError ? err.message : "Failed to load opportunities.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [tierFilter, stateFilter, statusFilter, searchTerm]);
+
+  useEffect(() => {
+    void loadFeed();
+  }, [loadFeed, authVersion]);
+
+  const loadDetail = useCallback(async (oppId: string) => {
+    setDetailLoading(true);
+    setDrawerNotice(null);
+    try {
+      const data = await fetchOpportunityDetail(oppId);
+      setDetail(data);
+    } catch (err) {
+      setDrawerNotice({
+        type: "error",
+        text: err instanceof Error ? err.message : "Failed to load opportunity detail.",
+      });
+    } finally {
+      setDetailLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedId) {
+      void loadDetail(selectedId);
+    } else {
+      setDetail(null);
+    }
+  }, [selectedId, loadDetail, authVersion]);
+
+  async function handleGenerateOutreach() {
+    if (!detail) return;
+    setActionBusy(true);
+    setDrawerNotice(null);
+    try {
+      const created = await generateOutreach(detail.id);
+      setDrawerNotice({
+        type: "ok",
+        text: `Generated ${created.length} verified PENDING_APPROVAL outreach candidate(s).`,
+      });
+      await Promise.all([loadDetail(detail.id), loadFeed()]);
+    } catch (err) {
+      setDrawerNotice({
+        type: "error",
+        text:
+          err instanceof ApiError
+            ? err.message
+            : "Outreach generation failed.",
+      });
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleSuppress() {
+    if (!detail) return;
+    setActionBusy(true);
+    setDrawerNotice(null);
+    try {
+      const res = await suppressCompany(detail.company.id);
+      setDrawerNotice({
+        type: "ok",
+        text: `Company suppressed (${res.disqualification_reason}). Rejected ${res.rejected_outreach_count} pending draft(s).`,
+      });
+      await Promise.all([loadDetail(detail.id), loadFeed()]);
+    } catch (err) {
+      setDrawerNotice({
+        type: "error",
+        text: err instanceof ApiError ? err.message : "Suppression failed.",
+      });
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  return (
+    <div className="mx-auto max-w-7xl space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-100">
+            Opportunity Feed
+          </h1>
+          <p className="mt-0.5 text-xs text-slate-400">
+            {total} tracked opportunity record(s) across passive discovery channels.
+          </p>
+        </div>
+      </div>
+
+      <div className="grid gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4 md:grid-cols-4">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
+          <input
+            type="text"
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+            placeholder="Search company or domain..."
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pl-9 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+          />
+        </div>
+
+        <select
+          value={tierFilter}
+          onChange={(e) => setTierFilter(e.target.value as PriorityTier | "")}
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+        >
+          {TIER_OPTIONS.map((opt) => (
+            <option key={opt.label} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={stateFilter}
+          onChange={(e) => setStateFilter(e.target.value as OpportunityState | "")}
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+        >
+          {STATE_OPTIONS.map((st) => (
+            <option key={st || "all-states"} value={st}>
+              {st || "All States"}
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value as OpportunityStatus | "")}
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+        >
+          {STATUS_OPTIONS.map((st) => (
+            <option key={st || "all-statuses"} value={st}>
+              {st || "All Statuses"}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {feedError && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+          {feedError}
+        </div>
+      )}
+
+      <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/50">
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-800 bg-slate-950/70 font-mono text-[11px] uppercase tracking-wider text-slate-400">
+                <th className="px-4 py-3">Company &amp; Domain</th>
+                <th className="px-4 py-3">Tier</th>
+                <th className="px-4 py-3">Score &amp; Breakdown</th>
+                <th className="px-4 py-3">Signals</th>
+                <th className="px-4 py-3">Demo Module</th>
+                <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80">
+              {loading ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-10 text-center font-mono text-slate-500">
+                    Loading opportunity feed...
+                  </td>
+                </tr>
+              ) : items.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
+                    No opportunities match your active filters.
+                  </td>
+                </tr>
+              ) : (
+                items.map((opp) => (
+                  <tr
+                    key={opp.id}
+                    className="transition-colors hover:bg-slate-900/90"
+                  >
+                    <td className="px-4 py-3">
+                      <div className="font-semibold text-slate-100">
+                        {opp.company.name}
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-400">
+                        {opp.company.canonical_domain}
+                      </div>
+                      <div className="mt-1">
+                        <StateBadge state={opp.state} />
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <TierBadge tier={opp.priority_tier} />
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="mb-1 font-mono text-sm font-bold text-slate-100">
+                        {opp.total_score !== null ? opp.total_score.toFixed(2) : "—"}
+                      </div>
+                      <ScoreBreakdownBar opportunity={opp} />
+                    </td>
+                    <td className="px-4 py-3 font-mono text-slate-300">
+                      <div>{opp.signals.length} signal(s)</div>
+                      <div className="text-[11px] text-slate-500">
+                        {opp.evidence_count} evidence
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <code className="rounded bg-slate-950 px-2 py-1 font-mono text-[11px] text-cyan-300">
+                        {opp.recommended_demo_module ?? "—"}
+                      </code>
+                    </td>
+                    <td className="px-4 py-3">
+                      <StatusBadge status={opp.status} />
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedId(opp.id)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        View Evidence
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {selectedId && (
+        <div className="fixed inset-0 z-40 flex justify-end bg-slate-950/75 backdrop-blur-xs">
+          <div className="flex h-full w-full max-w-2xl flex-col border-l border-slate-800 bg-slate-950 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">
+              <div>
+                <h2 className="text-base font-semibold text-slate-100">
+                  {detail ? detail.company.name : "Evidence & Findings Inspector"}
+                </h2>
+                {detail && (
+                  <p className="font-mono text-xs text-slate-400">
+                    {detail.company.canonical_domain} · Score{" "}
+                    {detail.total_score?.toFixed(2) ?? "—"}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedId(null)}
+                className="rounded-lg border border-slate-800 p-1.5 text-slate-400 hover:bg-slate-900 hover:text-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-6 overflow-y-auto p-6">
+              {detailLoading ? (
+                <div className="py-12 text-center font-mono text-xs text-slate-500">
+                  Loading immutable provenance...
+                </div>
+              ) : detail ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <TierBadge tier={detail.priority_tier} />
+                    <StateBadge state={detail.state} />
+                    <StatusBadge status={detail.status} />
+                    {detail.company.is_disqualified && (
+                      <span className="rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] text-rose-300">
+                        SUPPRESSED: {detail.company.disqualification_reason}
+                      </span>
+                    )}
+                  </div>
+
+                  {drawerNotice && (
+                    <div
+                      className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                        drawerNotice.type === "ok"
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                          : "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span>{drawerNotice.text}</span>
+                        {drawerNotice.type === "ok" && (
+                          <Link
+                            href="/outreach"
+                            className="shrink-0 font-semibold text-emerald-300 underline"
+                          >
+                            Review in Workspace →
+                          </Link>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={() => void handleGenerateOutreach()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Generate 3 Outreach Angles
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={actionBusy || detail.company.is_disqualified}
+                      onClick={() => void handleSuppress()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      <Ban className="h-3.5 w-3.5" />
+                      Suppress / Do Not Contact
+                    </button>
+                  </div>
+
+                  <section className="space-y-3">
+                    <h3 className="flex items-center gap-2 font-mono text-xs font-semibold uppercase tracking-wider text-slate-400">
+                      <FileCode2 className="h-3.5 w-3.5 text-rose-400" />
+                      Technical Findings ({detail.technical_findings.length})
+                    </h3>
+                    {detail.technical_findings.length === 0 ? (
+                      <p className="text-xs text-slate-500">
+                        No automated workflow/IaC findings attached.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {detail.technical_findings.map((finding) => (
+                          <div
+                            key={finding.id}
+                            className="rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono font-semibold text-slate-100">
+                                {finding.finding_type}
+                              </span>
+                              <SeverityBadge severity={finding.severity} />
+                            </div>
+                            {(finding.repo_name || finding.file_path) && (
+                              <div className="mt-1 font-mono text-[11px] text-cyan-300">
+                                {finding.repo_name} · {finding.file_path}
+                              </div>
+                            )}
+                            {finding.remediation_summary && (
+                              <p className="mt-1.5 text-slate-300">
+                                {finding.remediation_summary}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="space-y-3">
+                    <h3 className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-400">
+                      Immutable Evidence Provenance ({detail.evidence.length})
+                    </h3>
+                    {detail.evidence.length === 0 ? (
+                      <p className="text-xs text-slate-500">No evidence rows found.</p>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {detail.evidence.map((ev) => (
+                          <div
+                            key={ev.id}
+                            className="rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                                {ev.evidence_scope}
+                              </span>
+                              <span className="font-mono text-[10px] text-slate-500">
+                                sha256:{ev.content_hash.slice(0, 12)}
+                              </span>
+                            </div>
+                            <a
+                              href={ev.source_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="mt-2 inline-flex items-center gap-1 break-all font-mono text-[11px] text-cyan-400 hover:underline"
+                            >
+                              {ev.source_url}
+                              <ExternalLink className="h-3 w-3 shrink-0" />
+                            </a>
+                            <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded border border-slate-800 bg-slate-950 p-2.5 font-mono text-[11px] text-slate-300">
+                              {ev.raw_excerpt}
+                            </pre>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="space-y-3">
+                    <h3 className="flex items-center gap-2 font-mono text-xs font-semibold uppercase tracking-wider text-slate-400">
+                      <UserCheck className="h-3.5 w-3.5 text-emerald-400" />
+                      Decision Makers &amp; Contacts ({detail.people.length})
+                    </h3>
+                    {detail.people.length === 0 ? (
+                      <p className="text-xs text-slate-500">
+                        No decision-maker contacts discovered yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {detail.people.map((person) => {
+                          const personContacts = detail.contacts.filter(
+                            (c) => c.person_id === person.id,
+                          );
+                          return (
+                            <div
+                              key={person.id}
+                              className="rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs"
+                            >
+                              <div className="font-semibold text-slate-100">
+                                {person.full_name}{" "}
+                                <span className="font-mono text-[11px] text-slate-400">
+                                  ({person.role_title ?? person.persona_type ?? "Lead"})
+                                </span>
+                              </div>
+                              <div className="mt-1.5 space-y-1">
+                                {personContacts.map((c) => (
+                                  <div
+                                    key={c.id}
+                                    className="flex items-center justify-between font-mono text-[11px] text-slate-300"
+                                  >
+                                    <span>
+                                      [{c.channel}] {c.contact_value}
+                                    </span>
+                                    <span className="text-emerald-400">
+                                      {c.verification_status}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                </>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function OpportunityFeedPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="p-8 font-mono text-xs text-slate-500">
+          Loading Opportunity Feed...
+        </div>
+      }
+    >
+      <OpportunityFeedContent />
+    </Suspense>
+  );
+}
