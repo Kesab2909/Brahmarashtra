@@ -161,6 +161,9 @@ export interface OpportunityQueryParams {
   state?: OpportunityState | "";
   status?: OpportunityStatus | "";
   channel?: string;
+  date_from?: string;
+  date_to?: string;
+  tz_offset_minutes?: number;
   search?: string;
   limit?: number;
   offset?: number;
@@ -174,6 +177,11 @@ export async function fetchOpportunities(
   if (params.state) qs.set("state", params.state);
   if (params.status) qs.set("status", params.status);
   if (params.channel) qs.set("channel", params.channel);
+  if (params.date_from) qs.set("date_from", params.date_from);
+  if (params.date_to) qs.set("date_to", params.date_to);
+  if (params.tz_offset_minutes !== undefined) {
+    qs.set("tz_offset_minutes", String(params.tz_offset_minutes));
+  }
   if (params.search?.trim()) qs.set("search", params.search.trim());
   if (params.limit !== undefined) qs.set("limit", String(params.limit));
   if (params.offset !== undefined) qs.set("offset", String(params.offset));

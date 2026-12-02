@@ -1,10 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { Fragment, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Ban,
+  CalendarDays,
   ExternalLink,
   Eye,
   FileCode2,
@@ -16,6 +17,7 @@ import {
 
 import { useOperatorAuth } from "@/components/AuthProvider";
 import {
+  ChannelBadge,
   ScoreBreakdownBar,
   SeverityBadge,
   StateBadge,
@@ -70,19 +72,129 @@ const STATUS_OPTIONS: Array<OpportunityStatus | ""> = [
   "DISQUALIFIED",
 ];
 
+const FALLBACK_CHANNEL_LABELS: Record<string, string> = {
+  github: "GitHub",
+  reddit: "Reddit",
+  hacker_news: "Hacker News",
+  upwork: "Upwork",
+  fiverr: "Fiverr",
+  himalayas: "Himalayas",
+  wellfound: "Wellfound",
+  contra: "Contra",
+  bark: "Bark",
+  peopleperhour: "PeoplePerHour",
+  codeur: "Codeur.com",
+  freelance_de: "freelance.de",
+  infojobs: "InfoJobs",
+  addlance: "AddLance",
+  freelance_nl: "freelance.nl",
+  boutique: "Boutique",
+};
+
+const DATE_DISPLAY_FMT = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+
+const TIME_DISPLAY_FMT = new Intl.DateTimeFormat("en-US", {
+  hour: "numeric",
+  minute: "2-digit",
+});
+
+function toLocalYmd(d: Date): string {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function formatYmdLabel(ymd: string): string {
+  const [y, m, d] = ymd.split("-").map(Number);
+  if (!y || !m || !d) return ymd;
+  return DATE_DISPLAY_FMT.format(new Date(y, m - 1, d));
+}
+
+function getLocalDayKeys(): {
+  today: string;
+  yesterday: string;
+  sevenDaysAgo: string;
+  tzOffsetMinutes: number;
+} {
+  const now = new Date();
+  const todayDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const yesterdayDate = new Date(todayDate);
+  yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+  const sevenAgoDate = new Date(todayDate);
+  sevenAgoDate.setDate(sevenAgoDate.getDate() - 6);
+  return {
+    today: toLocalYmd(todayDate),
+    yesterday: toLocalYmd(yesterdayDate),
+    sevenDaysAgo: toLocalYmd(sevenAgoDate),
+    tzOffsetMinutes: -now.getTimezoneOffset(),
+  };
+}
+
+function resolveDateRange(dayFilter: string): {
+  date_from?: string;
+  date_to?: string;
+  tz_offset_minutes: number;
+} {
+  const { today, yesterday, sevenDaysAgo, tzOffsetMinutes } = getLocalDayKeys();
+  if (dayFilter === "today") {
+    return { date_from: today, date_to: today, tz_offset_minutes: tzOffsetMinutes };
+  }
+  if (dayFilter === "yesterday") {
+    return {
+      date_from: yesterday,
+      date_to: yesterday,
+      tz_offset_minutes: tzOffsetMinutes,
+    };
+  }
+  if (dayFilter === "last_7_days") {
+    return {
+      date_from: sevenDaysAgo,
+      date_to: today,
+      tz_offset_minutes: tzOffsetMinutes,
+    };
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dayFilter)) {
+    return {
+      date_from: dayFilter,
+      date_to: dayFilter,
+      tz_offset_minutes: tzOffsetMinutes,
+    };
+  }
+  return { tz_offset_minutes: tzOffsetMinutes };
+}
+
+interface DayCohortGroup {
+  dateKey: string;
+  heading: string;
+  items: OpportunityListItem[];
+}
+
 function OpportunityFeedContent() {
+  const router = useRouter();
+  const pathname = usePathname();
   const searchParams = useSearchParams();
   const initialTier = (searchParams.get("priority_tier") as PriorityTier | null) ?? "";
+  const initialChannel = (searchParams.get("channel") ?? "").trim().toLowerCase();
   const initialSelectedId = searchParams.get("id");
 
   const { authVersion } = useOperatorAuth();
+  const [channelFilter, setChannelFilter] = useState<string>(initialChannel);
   const [tierFilter, setTierFilter] = useState<PriorityTier | "">(initialTier);
   const [stateFilter, setStateFilter] = useState<OpportunityState | "">("");
   const [statusFilter, setStatusFilter] = useState<OpportunityStatus | "">("");
+  const [dayFilter, setDayFilter] = useState<string>("");
   const [searchTerm, setSearchTerm] = useState("");
 
   const [items, setItems] = useState<OpportunityListItem[]>([]);
   const [total, setTotal] = useState(0);
+  const [channelCounts, setChannelCounts] = useState<Record<string, number>>({});
+  const [channelLabels, setChannelLabels] = useState<Record<string, string>>({});
+  const [availableDates, setAvailableDates] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [feedError, setFeedError] = useState<string | null>(null);
 
@@ -95,19 +207,49 @@ function OpportunityFeedContent() {
   } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
+  // Sync active channel tab when URL query string changes (e.g. browser back/forward).
+  useEffect(() => {
+    const urlChannel = (searchParams.get("channel") ?? "").trim().toLowerCase();
+    setChannelFilter(urlChannel);
+  }, [searchParams]);
+
+  const handleSelectChannel = useCallback(
+    (slug: string) => {
+      const normalized = slug.trim().toLowerCase();
+      setChannelFilter(normalized);
+      const nextParams = new URLSearchParams(searchParams.toString());
+      if (normalized) {
+        nextParams.set("channel", normalized);
+      } else {
+        nextParams.delete("channel");
+      }
+      const nextQs = nextParams.toString();
+      router.push(nextQs ? `${pathname}?${nextQs}` : pathname, { scroll: false });
+    },
+    [pathname, router, searchParams],
+  );
+
   const loadFeed = useCallback(async () => {
     setLoading(true);
     setFeedError(null);
     try {
+      const dateRange = resolveDateRange(dayFilter);
       const res = await fetchOpportunities({
         priority_tier: tierFilter,
         state: stateFilter,
         status: statusFilter,
+        channel: channelFilter,
+        date_from: dateRange.date_from,
+        date_to: dateRange.date_to,
+        tz_offset_minutes: dateRange.tz_offset_minutes,
         search: searchTerm,
-        limit: 100,
+        limit: 500,
       });
       setItems(res.items);
       setTotal(res.total);
+      setChannelCounts(res.channel_counts ?? {});
+      setChannelLabels(res.channel_labels ?? {});
+      setAvailableDates(res.available_dates ?? []);
     } catch (err) {
       setFeedError(
         err instanceof ApiError ? err.message : "Failed to load opportunities.",
@@ -115,7 +257,7 @@ function OpportunityFeedContent() {
     } finally {
       setLoading(false);
     }
-  }, [tierFilter, stateFilter, statusFilter, searchTerm]);
+  }, [tierFilter, stateFilter, statusFilter, channelFilter, dayFilter, searchTerm]);
 
   useEffect(() => {
     void loadFeed();
@@ -144,6 +286,94 @@ function OpportunityFeedContent() {
       setDetail(null);
     }
   }, [selectedId, loadDetail, authVersion]);
+
+  const channelTabs = useMemo(() => {
+    const slugSet = new Set<string>([
+      ...Object.keys(channelLabels),
+      ...Object.keys(channelCounts),
+    ]);
+    if (slugSet.size === 0) {
+      for (const slug of Object.keys(FALLBACK_CHANNEL_LABELS)) {
+        slugSet.add(slug);
+      }
+    }
+    if (channelFilter) {
+      slugSet.add(channelFilter);
+    }
+
+    return Array.from(slugSet)
+      .map((slug) => ({
+        slug,
+        label:
+          channelLabels[slug] ??
+          FALLBACK_CHANNEL_LABELS[slug] ??
+          slug
+            .replace(/_/g, " ")
+            .replace(/\b\w/g, (ch) => ch.toUpperCase()),
+        count: channelCounts[slug] ?? 0,
+      }))
+      .sort(
+        (a, b) =>
+          b.count - a.count ||
+          a.label.localeCompare(b.label, undefined, { sensitivity: "base" }) ||
+          a.slug.localeCompare(b.slug),
+      );
+  }, [channelCounts, channelLabels, channelFilter]);
+
+  const allChannelsTotal = useMemo(
+    () => Object.values(channelCounts).reduce((sum, count) => sum + count, 0),
+    [channelCounts],
+  );
+
+  const dayGroups: DayCohortGroup[] = useMemo(() => {
+    const { today, yesterday } = getLocalDayKeys();
+    const byDay = new Map<string, OpportunityListItem[]>();
+
+    for (const opp of items) {
+      const rawTs = opp.discovered_at || opp.created_at;
+      const parsed = new Date(rawTs);
+      const dateKey = Number.isNaN(parsed.getTime())
+        ? "unknown"
+        : toLocalYmd(parsed);
+      const bucket = byDay.get(dateKey);
+      if (bucket) {
+        bucket.push(opp);
+      } else {
+        byDay.set(dateKey, [opp]);
+      }
+    }
+
+    const sortedKeys = Array.from(byDay.keys()).sort((a, b) => {
+      if (a === "unknown") return 1;
+      if (b === "unknown") return -1;
+      return b.localeCompare(a);
+    });
+
+    return sortedKeys.map((dateKey) => {
+      const groupItems = [...(byDay.get(dateKey) ?? [])].sort((a, b) => {
+        const scoreDiff = (b.total_score ?? -1) - (a.total_score ?? -1);
+        if (scoreDiff !== 0) return scoreDiff;
+        const aTime = new Date(a.discovered_at || a.created_at).getTime();
+        const bTime = new Date(b.discovered_at || b.created_at).getTime();
+        return bTime - aTime;
+      });
+
+      let dayLabel = "Undated";
+      if (dateKey === today) {
+        dayLabel = `Today — ${formatYmdLabel(dateKey)}`;
+      } else if (dateKey === yesterday) {
+        dayLabel = `Yesterday — ${formatYmdLabel(dateKey)}`;
+      } else if (dateKey !== "unknown") {
+        dayLabel = formatYmdLabel(dateKey);
+      }
+      const leadWord = groupItems.length === 1 ? "lead" : "leads";
+      return {
+        dateKey,
+        heading: `${dayLabel} (${groupItems.length} ${leadWord})`,
+        items: groupItems,
+      };
+    });
+  }, [items]);
 
   async function handleGenerateOutreach() {
     if (!detail) return;
@@ -198,12 +428,78 @@ function OpportunityFeedContent() {
             Opportunity Feed
           </h1>
           <p className="mt-0.5 text-xs text-slate-400">
-            {total} tracked opportunity record(s) across passive discovery channels.
+            {total} tracked opportunity record(s)
+            {channelFilter
+              ? ` in ${channelTabs.find((t) => t.slug === channelFilter)?.label ?? channelFilter}`
+              : " across passive discovery channels"}
+            .
           </p>
         </div>
       </div>
 
-      <div className="grid gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4 md:grid-cols-4">
+      {/* Horizontal Scrollable Channel Tab Bar */}
+      <div
+        role="tablist"
+        aria-label="Discovery channels"
+        className="flex items-center gap-1.5 overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/60 p-2"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={channelFilter === ""}
+          onClick={() => handleSelectChannel("")}
+          className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+            channelFilter === ""
+              ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700 hover:text-slate-100"
+          }`}
+        >
+          <span>All</span>
+          <span
+            className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+              channelFilter === ""
+                ? "bg-emerald-500/25 text-emerald-200"
+                : "bg-slate-800 text-slate-400"
+            }`}
+          >
+            {allChannelsTotal}
+          </span>
+        </button>
+
+        {channelTabs.map((tab) => {
+          const isActive = channelFilter === tab.slug;
+          return (
+            <button
+              key={tab.slug}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => handleSelectChannel(tab.slug)}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                isActive
+                  ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                  : tab.count === 0
+                    ? "border-slate-800/70 bg-slate-950/40 text-slate-500 hover:border-slate-700 hover:text-slate-300"
+                    : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700 hover:text-slate-100"
+              }`}
+            >
+              <span>{tab.label}</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                  isActive
+                    ? "bg-emerald-500/25 text-emerald-200"
+                    : "bg-slate-800 text-slate-400"
+                }`}
+              >
+                {tab.count}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Filters Row */}
+      <div className="grid gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4 md:grid-cols-5">
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
           <input
@@ -250,6 +546,27 @@ function OpportunityFeedContent() {
             </option>
           ))}
         </select>
+
+        <select
+          aria-label="Filter by day"
+          value={dayFilter}
+          onChange={(e) => setDayFilter(e.target.value)}
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+        >
+          <option value="">All Days</option>
+          <option value="today">Today</option>
+          <option value="yesterday">Yesterday</option>
+          <option value="last_7_days">Last 7 Days</option>
+          {availableDates.length > 0 && (
+            <optgroup label="Recent Dates">
+              {availableDates.map((ymd) => (
+                <option key={ymd} value={ymd}>
+                  {formatYmdLabel(ymd)}
+                </option>
+              ))}
+            </optgroup>
+          )}
+        </select>
       </div>
 
       {feedError && (
@@ -258,7 +575,7 @@ function OpportunityFeedContent() {
         </div>
       )}
 
-      <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/50">
+      <div className="rounded-xl border border-slate-800 bg-slate-900/50">
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
@@ -279,63 +596,91 @@ function OpportunityFeedContent() {
                     Loading opportunity feed...
                   </td>
                 </tr>
-              ) : items.length === 0 ? (
+              ) : dayGroups.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
                     No opportunities match your active filters.
                   </td>
                 </tr>
               ) : (
-                items.map((opp) => (
-                  <tr
-                    key={opp.id}
-                    className="transition-colors hover:bg-slate-900/90"
-                  >
-                    <td className="px-4 py-3">
-                      <div className="font-semibold text-slate-100">
-                        {opp.company.name}
-                      </div>
-                      <div className="font-mono text-[11px] text-slate-400">
-                        {opp.company.canonical_domain}
-                      </div>
-                      <div className="mt-1">
-                        <StateBadge state={opp.state} />
-                      </div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <TierBadge tier={opp.priority_tier} />
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="mb-1 font-mono text-sm font-bold text-slate-100">
-                        {opp.total_score !== null ? opp.total_score.toFixed(2) : "—"}
-                      </div>
-                      <ScoreBreakdownBar opportunity={opp} />
-                    </td>
-                    <td className="px-4 py-3 font-mono text-slate-300">
-                      <div>{opp.signals.length} signal(s)</div>
-                      <div className="text-[11px] text-slate-500">
-                        {opp.evidence_count} evidence
-                      </div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <code className="rounded bg-slate-950 px-2 py-1 font-mono text-[11px] text-cyan-300">
-                        {opp.recommended_demo_module ?? "—"}
-                      </code>
-                    </td>
-                    <td className="px-4 py-3">
-                      <StatusBadge status={opp.status} />
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedId(opp.id)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
-                      >
-                        <Eye className="h-3.5 w-3.5" />
-                        View Evidence
-                      </button>
-                    </td>
-                  </tr>
+                dayGroups.map((group) => (
+                  <Fragment key={group.dateKey}>
+                    <tr className="sticky top-0 z-10 border-y border-slate-800 bg-slate-950/95 backdrop-blur-xs">
+                      <td colSpan={7} className="px-4 py-2">
+                        <div className="flex items-center gap-2 font-mono text-[11px] font-semibold text-emerald-300">
+                          <CalendarDays className="h-3.5 w-3.5 text-emerald-400" />
+                          <span>{group.heading}</span>
+                        </div>
+                      </td>
+                    </tr>
+                    {group.items.map((opp) => {
+                      const discoveredDate = new Date(
+                        opp.discovered_at || opp.created_at,
+                      );
+                      const discoveredTime = Number.isNaN(discoveredDate.getTime())
+                        ? null
+                        : TIME_DISPLAY_FMT.format(discoveredDate);
+
+                      return (
+                        <tr
+                          key={opp.id}
+                          className="transition-colors hover:bg-slate-900/90"
+                        >
+                          <td className="px-4 py-3">
+                            <div className="font-semibold text-slate-100">
+                              {opp.company.name}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-400">
+                              {opp.company.canonical_domain}
+                            </div>
+                            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                              <ChannelBadge
+                                channel={opp.channel}
+                                label={opp.channel_label}
+                              />
+                              <StateBadge state={opp.state} />
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <TierBadge tier={opp.priority_tier} />
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="mb-1 font-mono text-sm font-bold text-slate-100">
+                              {opp.total_score !== null
+                                ? opp.total_score.toFixed(2)
+                                : "—"}
+                            </div>
+                            <ScoreBreakdownBar opportunity={opp} />
+                          </td>
+                          <td className="px-4 py-3 font-mono text-slate-300">
+                            <div>{opp.signals.length} signal(s)</div>
+                            <div className="text-[11px] text-slate-500">
+                              {opp.evidence_count} evidence
+                              {discoveredTime ? ` · ${discoveredTime}` : ""}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <code className="rounded bg-slate-950 px-2 py-1 font-mono text-[11px] text-cyan-300">
+                              {opp.recommended_demo_module ?? "—"}
+                            </code>
+                          </td>
+                          <td className="px-4 py-3">
+                            <StatusBadge status={opp.status} />
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedId(opp.id)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              View Evidence
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </Fragment>
                 ))
               )}
             </tbody>
@@ -375,6 +720,10 @@ function OpportunityFeedContent() {
               ) : detail ? (
                 <>
                   <div className="flex flex-wrap items-center gap-2">
+                    <ChannelBadge
+                      channel={detail.channel}
+                      label={detail.channel_label}
+                    />
                     <TierBadge tier={detail.priority_tier} />
                     <StateBadge state={detail.state} />
                     <StatusBadge status={detail.status} />

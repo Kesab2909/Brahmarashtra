@@ -98,6 +98,48 @@ export function StatusBadge({ status }: { status: OpportunityStatus }) {
   );
 }
 
+const CHANNEL_BADGE_STYLES: Record<string, string> = {
+  github: "border-violet-500/40 bg-violet-500/15 text-violet-300",
+  reddit: "border-orange-500/40 bg-orange-500/15 text-orange-300",
+  hacker_news: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+  upwork: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+  fiverr: "border-teal-500/40 bg-teal-500/15 text-teal-300",
+  himalayas: "border-indigo-500/40 bg-indigo-500/15 text-indigo-300",
+  wellfound: "border-rose-500/40 bg-rose-500/15 text-rose-300",
+  contra: "border-purple-500/40 bg-purple-500/15 text-purple-300",
+  bark: "border-sky-500/40 bg-sky-500/15 text-sky-300",
+  peopleperhour: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+  codeur: "border-blue-500/40 bg-blue-500/15 text-blue-300",
+  freelance_de: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+  infojobs: "border-sky-400/40 bg-sky-500/15 text-sky-200",
+  addlance: "border-emerald-400/40 bg-emerald-500/15 text-emerald-200",
+  freelance_nl: "border-orange-400/40 bg-orange-500/15 text-orange-200",
+  boutique: "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300",
+  crt_trust: "border-blue-500/40 bg-blue-500/15 text-blue-300",
+  hiring_ats: "border-lime-500/40 bg-lime-500/15 text-lime-300",
+  launch_radar: "border-yellow-500/40 bg-yellow-500/15 text-yellow-300",
+};
+
+export function ChannelBadge({
+  channel,
+  label,
+}: {
+  channel: string;
+  label: string;
+}) {
+  const cls =
+    CHANNEL_BADGE_STYLES[channel] ??
+    "border-slate-600/70 bg-slate-800/80 text-slate-200";
+
+  return (
+    <span
+      className={`inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium tracking-wide ${cls}`}
+    >
+      {label}
+    </span>
+  );
+}
+
 export function ScoreBreakdownBar({
   opportunity,
 }: {

@@ -1,7 +1,7 @@
 """Authenticated REST endpoints for opportunities, scoring details, and company suppression."""
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -27,9 +27,19 @@ from app.db.models import (
     PriorityTier,
     ScoringHistory,
     Signal,
+    Source,
     TechnicalFinding,
 )
 from app.db.session import get_db
+from app.services.channel_resolver import (
+    SignalEvidenceMeta,
+    compute_discovered_at,
+    derive_opportunity_channel,
+    get_channel_label,
+    get_configured_channel_labels,
+    normalize_channel_slug,
+    to_local_date,
+)
 from app.services.followup_engine import (
     CANCELLATION_STATUSES,
     cancel_pending_follow_ups,
@@ -150,6 +160,9 @@ class OpportunityListItemOut(BaseModel):
     id: uuid.UUID
     company: CompanySummaryOut
     channel_code: str | None
+    channel: str
+    channel_label: str
+    discovered_at: datetime
     state: OpportunityState
     priority_tier: PriorityTier | None
     fit_score: float | None
@@ -175,6 +188,25 @@ class OpportunityListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+    channel_counts: dict[str, int]
+    channel_labels: dict[str, str]
+    available_dates: list[str]
+
+
+class ChannelCountOut(BaseModel):
+    """Channel summary item for feed tab counts."""
+
+    channel: str
+    label: str
+    count: int
+
+
+class OpportunityChannelsResponse(BaseModel):
+    """Distinct channels and opportunity counts across the dataset."""
+
+    channels: list[ChannelCountOut]
+    channel_counts: dict[str, int]
+    total: int
 
 
 class OpportunityDetailOut(BaseModel):
@@ -183,6 +215,9 @@ class OpportunityDetailOut(BaseModel):
     id: uuid.UUID
     company: CompanySummaryOut
     channel_code: str | None
+    channel: str
+    channel_label: str
+    discovered_at: datetime
     state: OpportunityState
     priority_tier: PriorityTier | None
     fit_score: float | None
@@ -263,6 +298,177 @@ def _serialize_outreach(msg: OutreachMessage) -> OutreachMessageOut:
     )
 
 
+async def _classify_opportunities(
+    db: AsyncSession,
+    rows: list[tuple[Opportunity, Company, str | None]],
+) -> tuple[
+    dict[uuid.UUID, tuple[str, str, datetime]],
+    dict[uuid.UUID, list[SignalOut]],
+]:
+    """Derive `(channel, channel_label, discovered_at)` and serialized signals per opportunity."""
+    classifications: dict[uuid.UUID, tuple[str, str, datetime]] = {}
+    signals_by_opp: dict[uuid.UUID, list[SignalOut]] = {}
+    if not rows:
+        return classifications, signals_by_opp
+
+    opp_ids = [opp.id for opp, _, _ in rows]
+    company_ids = list({comp.id for _, comp, _ in rows})
+
+    sig_rows = (
+        await db.execute(
+            select(Signal, Source.name)
+            .outerjoin(Source, Signal.source_id == Source.id)
+            .where(Signal.opportunity_id.in_(opp_ids))
+            .order_by(Signal.detected_at.asc())
+        )
+    ).all()
+
+    ev_rows = (
+        await db.execute(
+            select(
+                Evidence.signal_id,
+                Evidence.company_id,
+                Evidence.source_url,
+                Evidence.structured_data,
+                Source.name,
+            )
+            .outerjoin(Source, Evidence.source_id == Source.id)
+            .where(Evidence.company_id.in_(company_ids))
+            .order_by(Evidence.captured_at.asc())
+        )
+    ).all()
+
+    ev_by_signal: dict[
+        uuid.UUID,
+        list[tuple[str | None, dict[str, Any] | None, str | None]],
+    ] = {}
+    ev_by_company: dict[
+        uuid.UUID,
+        list[tuple[uuid.UUID | None, str | None, dict[str, Any] | None, str | None]],
+    ] = {}
+    for sig_id, comp_id, source_url, structured_data, ev_source_name in ev_rows:
+        if sig_id is not None:
+            ev_by_signal.setdefault(sig_id, []).append(
+                (source_url, structured_data, ev_source_name)
+            )
+        if comp_id is not None:
+            ev_by_company.setdefault(comp_id, []).append(
+                (sig_id, source_url, structured_data, ev_source_name)
+            )
+
+    raw_signals_by_opp: dict[uuid.UUID, list[tuple[Signal, str | None]]] = {}
+    for sig, sig_source_name in sig_rows:
+        if sig.opportunity_id is not None:
+            raw_signals_by_opp.setdefault(sig.opportunity_id, []).append((sig, sig_source_name))
+
+    for opp, company, channel_code in rows:
+        opp_sigs = raw_signals_by_opp.get(opp.id, [])
+        # Serialize newest-first for API display while keeping earliest-first for classification.
+        signals_by_opp[opp.id] = [
+            SignalOut(
+                id=sig.id,
+                signal_type=sig.signal_type,
+                signal_category=sig.signal_category.value,
+                weight=sig.weight,
+                detected_at=sig.detected_at,
+            )
+            for sig, _ in reversed(opp_sigs)
+        ]
+
+        sig_meta: list[SignalEvidenceMeta] = []
+        sig_ids_seen: set[uuid.UUID] = set()
+        sig_timestamps: list[datetime] = []
+        for sig, sig_source_name in opp_sigs:
+            sig_ids_seen.add(sig.id)
+            sig_timestamps.append(sig.detected_at)
+            linked_ev = ev_by_signal.get(sig.id, [])
+            if linked_ev:
+                for source_url, structured_data, ev_source_name in linked_ev:
+                    sig_meta.append(
+                        SignalEvidenceMeta(
+                            signal_type=sig.signal_type,
+                            detected_at=sig.detected_at,
+                            signal_source_name=sig_source_name,
+                            evidence_source_name=ev_source_name,
+                            source_url=source_url,
+                            structured_data=structured_data,
+                        )
+                    )
+            else:
+                sig_meta.append(
+                    SignalEvidenceMeta(
+                        signal_type=sig.signal_type,
+                        detected_at=sig.detected_at,
+                        signal_source_name=sig_source_name,
+                        evidence_source_name=None,
+                        source_url=None,
+                        structured_data=None,
+                    )
+                )
+
+        extra_meta = [
+            SignalEvidenceMeta(
+                signal_type=None,
+                detected_at=None,
+                signal_source_name=None,
+                evidence_source_name=ev_source_name,
+                source_url=source_url,
+                structured_data=structured_data,
+            )
+            for sig_id, source_url, structured_data, ev_source_name in ev_by_company.get(
+                company.id, []
+            )
+            if sig_id not in sig_ids_seen
+        ]
+
+        ch_slug, ch_label = derive_opportunity_channel(
+            signals_meta=sig_meta,
+            extra_evidence_meta=extra_meta,
+            canonical_domain=company.canonical_domain,
+            tech_stack=company.tech_stack,
+            state=opp.state,
+            fit_score=opp.fit_score,
+            tech_score=opp.tech_score,
+            channel_code=channel_code,
+        )
+        discovered_at = compute_discovered_at(sig_timestamps, opp.created_at)
+        classifications[opp.id] = (ch_slug, ch_label, discovered_at)
+
+    return classifications, signals_by_opp
+
+
+def _sort_channel_counts(
+    counts: dict[str, int],
+    labels: dict[str, str],
+) -> list[ChannelCountOut]:
+    """Order channels by count descending, then alphabetically by label."""
+
+    def _sort_key(slug: str) -> tuple[int, str, str]:
+        label = (labels.get(slug) or get_channel_label(slug)).lower()
+        return (-counts.get(slug, 0), label, slug)
+
+    return [
+        ChannelCountOut(
+            channel=slug,
+            label=labels.get(slug) or get_channel_label(slug),
+            count=counts[slug],
+        )
+        for slug in sorted(counts.keys(), key=_sort_key)
+    ]
+
+
+async def _load_configured_channel_labels(db: AsyncSession) -> dict[str, str]:
+    """Merge static configured channel registries with live AcquisitionChannel and Source rows."""
+    channel_rows = (await db.execute(select(AcquisitionChannel.code))).all()
+    source_rows = (await db.execute(select(Source.name, Source.config_json))).all()
+    db_codes = [row[0] for row in channel_rows if row and row[0]]
+    db_sources = [(row[0], row[1]) for row in source_rows if row and row[0]]
+    return get_configured_channel_labels(
+        db_channel_codes=db_codes,
+        db_sources=db_sources,
+    )
+
+
 @router.get("/opportunities", response_model=OpportunityListResponse)
 async def list_opportunities(
     db: Annotated[AsyncSession, Depends(get_db)],
@@ -270,18 +476,16 @@ async def list_opportunities(
     state: OpportunityState | None = None,
     opp_status: Annotated[OpportunityStatus | None, Query(alias="status")] = None,
     channel: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    tz_offset_minutes: int = Query(0, ge=-840, le=840),
     search: str | None = None,
-    limit: int = Query(50, ge=1, le=200),
+    limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ) -> OpportunityListResponse:
-    """List paginated opportunities with nested company, signals, and counts."""
+    """List paginated opportunities with normalized channel metadata, date filters, and counts."""
     base_stmt = (
         select(Opportunity, Company, AcquisitionChannel.code)
-        .join(Company, Opportunity.company_id == Company.id)
-        .outerjoin(AcquisitionChannel, Opportunity.channel_id == AcquisitionChannel.id)
-    )
-    count_stmt = (
-        select(func.count(Opportunity.id))
         .join(Company, Opportunity.company_id == Company.id)
         .outerjoin(AcquisitionChannel, Opportunity.channel_id == AcquisitionChannel.id)
     )
@@ -293,8 +497,6 @@ async def list_opportunities(
         filters.append(Opportunity.state == state)
     if opp_status is not None:
         filters.append(Opportunity.status == opp_status)
-    if channel:
-        filters.append(AcquisitionChannel.code == channel.strip().upper())
     if search and search.strip():
         pattern = f"%{search.strip()}%"
         filters.append(
@@ -306,47 +508,64 @@ async def list_opportunities(
 
     for flt in filters:
         base_stmt = base_stmt.where(flt)
-        count_stmt = count_stmt.where(flt)
 
-    total = int((await db.scalar(count_stmt)) or 0)
-    rows = (
+    all_rows = (
         await db.execute(
             base_stmt.order_by(
                 Opportunity.total_score.desc().nulls_last(),
                 Opportunity.created_at.desc(),
             )
-            .limit(limit)
-            .offset(offset)
         )
     ).all()
 
-    opp_ids = [opp.id for opp, _, _ in rows]
-    company_ids = [comp.id for _, comp, _ in rows]
+    classifications, signals_by_opp = await _classify_opportunities(db, list(all_rows))
 
-    signals_by_opp: dict[uuid.UUID, list[SignalOut]] = {}
+    configured_labels = await _load_configured_channel_labels(db)
+    channel_labels: dict[str, str] = dict(configured_labels)
+    base_channel_set: set[str] = set(configured_labels.keys())
+    available_date_set: set[str] = set()
+    date_filtered_rows: list[tuple[Opportunity, Company, str | None]] = []
+
+    for opp, company, channel_code in all_rows:
+        ch_slug, ch_label, discovered_at = classifications[opp.id]
+        channel_labels[ch_slug] = ch_label
+        base_channel_set.add(ch_slug)
+        local_day = to_local_date(discovered_at, tz_offset_minutes)
+        available_date_set.add(local_day.isoformat())
+        if date_from is not None and local_day < date_from:
+            continue
+        if date_to is not None and local_day > date_to:
+            continue
+        date_filtered_rows.append((opp, company, channel_code))
+
+    channel_counts: dict[str, int] = {slug: 0 for slug in sorted(base_channel_set)}
+    for opp, _company, _channel_code in date_filtered_rows:
+        ch_slug, ch_label, _discovered_at = classifications[opp.id]
+        channel_labels[ch_slug] = ch_label
+        channel_counts[ch_slug] = channel_counts.get(ch_slug, 0) + 1
+
+    if channel and channel.strip():
+        req_slug = normalize_channel_slug(channel)
+        req_raw_upper = channel.strip().upper()
+        matched_rows = [
+            (opp, company, channel_code)
+            for opp, company, channel_code in date_filtered_rows
+            if classifications[opp.id][0] == req_slug
+            or (channel_code is not None and channel_code.upper() == req_raw_upper)
+        ]
+    else:
+        matched_rows = date_filtered_rows
+
+    total = len(matched_rows)
+    page_rows = matched_rows[offset : offset + limit]
+
+    opp_ids = [opp.id for opp, _, _ in page_rows]
+    company_ids = list({comp.id for _, comp, _ in page_rows})
+
     evidence_counts: dict[uuid.UUID, int] = {}
     pending_counts: dict[uuid.UUID, int] = {}
 
     if opp_ids:
-        sig_rows = (
-            await db.scalars(
-                select(Signal)
-                .where(Signal.opportunity_id.in_(opp_ids))
-                .order_by(Signal.detected_at.desc())
-            )
-        ).all()
-        for sig in sig_rows:
-            if sig.opportunity_id is not None:
-                signals_by_opp.setdefault(sig.opportunity_id, []).append(
-                    SignalOut(
-                        id=sig.id,
-                        signal_type=sig.signal_type,
-                        signal_category=sig.signal_category.value,
-                        weight=sig.weight,
-                        detected_at=sig.detected_at,
-                    )
-                )
-
         ev_rows = (
             await db.execute(
                 select(Evidence.company_id, func.count(Evidence.id))
@@ -371,31 +590,74 @@ async def list_opportunities(
         for opp_id, cnt in msg_rows:
             pending_counts[opp_id] = int(cnt)
 
-    items = [
-        OpportunityListItemOut(
-            id=opp.id,
-            company=_serialize_company(company),
-            channel_code=channel_code,
-            state=opp.state,
-            priority_tier=opp.priority_tier,
-            fit_score=opp.fit_score,
-            tech_score=opp.tech_score,
-            intent_score=opp.intent_score,
-            urgency_score=opp.urgency_score,
-            contact_score=opp.contact_score,
-            total_score=opp.total_score,
-            score_explanation=opp.score_explanation,
-            recommended_demo_module=opp.recommended_demo_module,
-            status=opp.status,
-            signals=signals_by_opp.get(opp.id, []),
-            evidence_count=evidence_counts.get(company.id, 0),
-            pending_outreach_count=pending_counts.get(opp.id, 0),
-            created_at=opp.created_at,
-            updated_at=opp.updated_at,
+    items = []
+    for opp, company, channel_code in page_rows:
+        ch_slug, ch_label, discovered_at = classifications[opp.id]
+        items.append(
+            OpportunityListItemOut(
+                id=opp.id,
+                company=_serialize_company(company),
+                channel_code=channel_code,
+                channel=ch_slug,
+                channel_label=ch_label,
+                discovered_at=discovered_at,
+                state=opp.state,
+                priority_tier=opp.priority_tier,
+                fit_score=opp.fit_score,
+                tech_score=opp.tech_score,
+                intent_score=opp.intent_score,
+                urgency_score=opp.urgency_score,
+                contact_score=opp.contact_score,
+                total_score=opp.total_score,
+                score_explanation=opp.score_explanation,
+                recommended_demo_module=opp.recommended_demo_module,
+                status=opp.status,
+                signals=signals_by_opp.get(opp.id, []),
+                evidence_count=evidence_counts.get(company.id, 0),
+                pending_outreach_count=pending_counts.get(opp.id, 0),
+                created_at=opp.created_at,
+                updated_at=opp.updated_at,
+            )
         )
-        for opp, company, channel_code in rows
-    ]
-    return OpportunityListResponse(items=items, total=total, limit=limit, offset=offset)
+
+    available_dates = sorted(available_date_set, reverse=True)[:90]
+    return OpportunityListResponse(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        channel_counts=channel_counts,
+        channel_labels=channel_labels,
+        available_dates=available_dates,
+    )
+
+
+@router.get("/opportunities/channels", response_model=OpportunityChannelsResponse)
+async def list_opportunity_channels(
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> OpportunityChannelsResponse:
+    """Return exact opportunity counts and labels for every channel in the dataset."""
+    rows = (
+        await db.execute(
+            select(Opportunity, Company, AcquisitionChannel.code)
+            .join(Company, Opportunity.company_id == Company.id)
+            .outerjoin(AcquisitionChannel, Opportunity.channel_id == AcquisitionChannel.id)
+        )
+    ).all()
+    classifications, _ = await _classify_opportunities(db, list(rows))
+    configured_labels = await _load_configured_channel_labels(db)
+    counts: dict[str, int] = {slug: 0 for slug in sorted(configured_labels.keys())}
+    labels: dict[str, str] = dict(configured_labels)
+    for opp, _company, _channel_code in rows:
+        ch_slug, ch_label, _ = classifications[opp.id]
+        counts[ch_slug] = counts.get(ch_slug, 0) + 1
+        labels[ch_slug] = ch_label
+
+    return OpportunityChannelsResponse(
+        channels=_sort_channel_counts(counts, labels),
+        channel_counts=counts,
+        total=len(rows),
+    )
 
 
 @router.get("/opportunities/{opportunity_id}", response_model=OpportunityDetailOut)
@@ -416,6 +678,8 @@ async def get_opportunity_detail(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Opportunity not found")
 
     opp, company, channel_code = row
+    classifications, _ = await _classify_opportunities(db, [(opp, company, channel_code)])
+    ch_slug, ch_label, discovered_at = classifications[opp.id]
 
     people = (
         await db.scalars(select(Person).where(Person.company_id == company.id))
@@ -468,6 +732,9 @@ async def get_opportunity_detail(
         id=opp.id,
         company=_serialize_company(company),
         channel_code=channel_code,
+        channel=ch_slug,
+        channel_label=ch_label,
+        discovered_at=discovered_at,
         state=opp.state,
         priority_tier=opp.priority_tier,
         fit_score=opp.fit_score,

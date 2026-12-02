@@ -56,6 +56,14 @@ ALERT_DOMAIN_TAGS: dict[str, str] = {
     "foorilla.com": "foorilla",
     "remoterocketship.com": "remoterocketship",
     "jobsforge.io": "jobsforge",
+    "codeur.com": "codeur",
+    "freelance.de": "freelance_de",
+    "infojobs.net": "infojobs",
+    "infojobs.it": "infojobs",
+    "infojobs.es": "infojobs",
+    "addlance.com": "addlance",
+    "freelance.nl": "freelance_nl",
+    "fiverr.com": "fiverr",
     "reddit.com": "f5bot_reddit",
     "news.ycombinator.com": "f5bot_hn",
     "lobste.rs": "f5bot_lobsters",
@@ -84,6 +92,12 @@ BOARD_DISPLAY_NAMES: dict[str, str] = {
     "foorilla": "Foorilla",
     "remoterocketship": "Remote Rocketship",
     "jobsforge": "JobsForge",
+    "codeur": "Codeur.com",
+    "freelance_de": "freelance.de",
+    "infojobs": "InfoJobs",
+    "addlance": "AddLance",
+    "freelance_nl": "freelance.nl",
+    "fiverr": "Fiverr",
 }
 
 SNIPER_PLATFORMS: frozenset[str] = frozenset(
@@ -93,6 +107,11 @@ SNIPER_PLATFORMS: frozenset[str] = frozenset(
         "peopleperhour",
         "bark",
         "kolabtree",
+        "codeur",
+        "freelance_de",
+        "infojobs",
+        "addlance",
+        "freelance_nl",
         "f5bot",
         "f5bot_reddit",
         "f5bot_hn",
@@ -110,6 +129,12 @@ _BOARD_HINT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bstartup\.?jobs\b", re.IGNORECASE), "startup_jobs"),
     (re.compile(r"\bwellfound\b", re.IGNORECASE), "wellfound"),
     (re.compile(r"\bwork\s*at\s*a\s*startup\b", re.IGNORECASE), "workatastartup"),
+    (re.compile(r"\bcodeur(?:\.com)?\b", re.IGNORECASE), "codeur"),
+    (re.compile(r"\bfreelance\.de\b", re.IGNORECASE), "freelance_de"),
+    (re.compile(r"\binfojobs(?:\.(?:net|it|es))?\b", re.IGNORECASE), "infojobs"),
+    (re.compile(r"\baddlance(?:\.com)?\b", re.IGNORECASE), "addlance"),
+    (re.compile(r"\bfreelance\.nl\b", re.IGNORECASE), "freelance_nl"),
+    (re.compile(r"\bfiverr(?:\.com)?\b", re.IGNORECASE), "fiverr"),
 )
 
 _TRACKING_PARAMS: frozenset[str] = frozenset(
@@ -187,6 +212,30 @@ _JOB_URL_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"https?://(?:www\.)?remotive\.(?:com|io)/remote-jobs/[^\s\"'<>)]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"https?://(?:www\.)?codeur\.com/projects?/[^\s\"'<>)]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"https?://(?:www\.)?freelance\.de/(?:projekte|projekt|jobs?)/[^\s\"'<>)]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"https?://(?:www\.)?infojobs\.(?:net|it|es)/(?!login|register|signup|account)[^\s\"'<>)]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"https?://(?:www\.)?addlance\.com/(?:progetti|progetto|projects?|jobs?)/[^\s\"'<>)]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"https?://(?:www\.)?freelance\.nl/(?:opdrachten|opdracht|projecten|projects?)/[^\s\"'<>)]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"https?://(?:www\.)?fiverr\.com/(?!login|register|signup|join)[^\s\"'<>)]+",
         re.IGNORECASE,
     ),
     re.compile(
@@ -426,6 +475,9 @@ def _detect_platform(
         return host_tag
     if sender_tag := _match_domain_tag(sender):
         return sender_tag
+    for pattern, board_tag in _BOARD_HINT_PATTERNS:
+        if pattern.search(sender):
+            return board_tag
     if subject_tag := _match_domain_tag(subject):
         return subject_tag
     if host and host != "alerts.brahmastra.local":
@@ -736,6 +788,7 @@ def parse_marketplace_email(
             excerpt_parts.append(f"Stack: {', '.join(keywords)}")
         excerpt = " | ".join(excerpt_parts)
 
+        sender_domain = _extract_sender_domain(sender)
         payloads.append(
             RawSignalPayload(
                 source_name="marketplace_imap",
@@ -748,8 +801,10 @@ def parse_marketplace_email(
                 raw_excerpt=excerpt,
                 structured_data={
                     "platform": platform,
+                    "channel": platform,
                     "board_name": board_name,
                     "via_sender": sender_tag,
+                    "sender_domain": sender_domain,
                     "speed_priority": sniper_tier,
                     "sniper_tier": sniper_tier,
                     "job_title": job_title,

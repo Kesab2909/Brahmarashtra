@@ -39,6 +39,12 @@ AGGREGATOR_DOMAINS: frozenset[str] = frozenset(
         "sprinto.com",
         "amazonaws.com",
         "sec.gov",
+        "codeur.com",
+        "freelance.de",
+        "infojobs.net",
+        "infojobs.it",
+        "addlance.com",
+        "freelance.nl",
     }
 )
 

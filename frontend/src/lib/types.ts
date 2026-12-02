@@ -121,6 +121,9 @@ export interface OpportunityListItem {
   id: string;
   company: CompanySummary;
   channel_code: string | null;
+  channel: string;
+  channel_label: string;
+  discovered_at: string;
   state: OpportunityState;
   priority_tier: PriorityTier | null;
   fit_score: number | null;
@@ -144,6 +147,9 @@ export interface OpportunityListResponse {
   total: number;
   limit: number;
   offset: number;
+  channel_counts: Record<string, number>;
+  channel_labels: Record<string, string>;
+  available_dates: string[];
 }
 
 export interface OpportunityDetail extends OpportunityListItem {
