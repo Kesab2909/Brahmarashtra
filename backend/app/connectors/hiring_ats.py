@@ -1,5 +1,6 @@
 """Hiring intelligence connector for HN Algolia and public ATS JSON job boards."""
 
+import asyncio
 import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -17,9 +18,112 @@ HN_ALGOLIA_URL = (
 _USER_AGENT = "ProjectBrahmastra-EngineA/0.1 (passive-hiring-observer)"
 
 _ROLE_RE = re.compile(
-    r"\b(devops|platform|infrastructure|infra|security|devsecops|cloud|sre|site\s+reliability)\b",
+    r"\b(devops|platform|infrastructure|infra|security|devsecops|cloud|sre|"
+    r"site\s+reliability|kubernetes|terraform|appsec|secops|iam|compliance)\b",
     re.IGNORECASE,
 )
+
+# Verified high-growth SaaS & AI company slugs split by ATS provider (30+ active boards).
+DEFAULT_ASHBY_SLUGS: tuple[str, ...] = (
+    "notion",
+    "linear",
+    "openai",
+    "ramp",
+    "supabase",
+    "replit",
+    "elevenlabs",
+    "perplexity",
+    "posthog",
+    "clerk",
+    "neon",
+    "modal",
+    "anyscale",
+    "cohere",
+    "runway",
+    "webflow",
+    "miro",
+    "vanta",
+    "drata",
+    "snyk",
+    "render",
+    "langchain",
+    "temporal",
+    "sentry",
+    "1password",
+)
+
+DEFAULT_GREENHOUSE_SLUGS: tuple[str, ...] = (
+    "vercel",
+    "anthropic",
+    "stripe",
+    "figma",
+    "brex",
+    "scaleai",
+    "databricks",
+    "togetherai",
+    "airtable",
+    "lattice",
+    "chainguard",
+    "tailscale",
+    "planetscale",
+    "datadog",
+)
+
+DEFAULT_LEVER_SLUGS: tuple[str, ...] = (
+    "wealthfront",
+    "spotify",
+    "zoox",
+    "outreach",
+    "fly",
+    "neon",
+)
+
+DEFAULT_ATS_DOMAINS: dict[str, str] = {
+    "notion": "notion.so",
+    "linear": "linear.app",
+    "vercel": "vercel.com",
+    "anthropic": "anthropic.com",
+    "openai": "openai.com",
+    "stripe": "stripe.com",
+    "figma": "figma.com",
+    "ramp": "ramp.com",
+    "brex": "brex.com",
+    "scaleai": "scale.com",
+    "databricks": "databricks.com",
+    "supabase": "supabase.com",
+    "replit": "replit.com",
+    "elevenlabs": "elevenlabs.io",
+    "perplexity": "perplexity.ai",
+    "posthog": "posthog.com",
+    "clerk": "clerk.com",
+    "neon": "neon.tech",
+    "modal": "modal.com",
+    "anyscale": "anyscale.com",
+    "togetherai": "together.ai",
+    "cohere": "cohere.com",
+    "runway": "runwayml.com",
+    "airtable": "airtable.com",
+    "webflow": "webflow.com",
+    "miro": "miro.com",
+    "lattice": "lattice.com",
+    "vanta": "vanta.com",
+    "drata": "drata.com",
+    "snyk": "snyk.io",
+    "render": "render.com",
+    "langchain": "langchain.com",
+    "temporal": "temporal.io",
+    "sentry": "sentry.io",
+    "1password": "1password.com",
+    "chainguard": "chainguard.dev",
+    "tailscale": "tailscale.com",
+    "planetscale": "planetscale.com",
+    "datadog": "datadoghq.com",
+    "wealthfront": "wealthfront.com",
+    "spotify": "spotify.com",
+    "zoox": "zoox.com",
+    "outreach": "outreach.io",
+    "fly": "fly.io",
+}
 
 
 def derive_candidate_slugs(
@@ -104,17 +208,34 @@ class HiringAtsConnector(BaseConnector):
         candidate_slugs: list[str] | None = None,
         candidate_domains: dict[str, str] | None = None,
         hn_url: str = HN_ALGOLIA_URL,
+        use_default_slugs: bool | None = None,
     ) -> None:
         self._transport = transport
         self._timeout = timeout
-        self._greenhouse_slugs = greenhouse_slugs or []
-        self._ashby_slugs = ashby_slugs or []
-        self._lever_slugs = lever_slugs or []
-        self._candidate_domains: dict[str, str] = {
-            k.strip().lower(): v.strip().lower()
-            for k, v in (candidate_domains or {}).items()
-            if k.strip() and v.strip()
-        }
+        enable_defaults = (
+            use_default_slugs if use_default_slugs is not None else (transport is None)
+        )
+        self._greenhouse_slugs = (
+            list(DEFAULT_GREENHOUSE_SLUGS)
+            if (greenhouse_slugs is None and enable_defaults)
+            else list(greenhouse_slugs or [])
+        )
+        self._ashby_slugs = (
+            list(DEFAULT_ASHBY_SLUGS)
+            if (ashby_slugs is None and enable_defaults)
+            else list(ashby_slugs or [])
+        )
+        self._lever_slugs = (
+            list(DEFAULT_LEVER_SLUGS)
+            if (lever_slugs is None and enable_defaults)
+            else list(lever_slugs or [])
+        )
+        self._candidate_domains: dict[str, str] = (
+            dict(DEFAULT_ATS_DOMAINS) if enable_defaults else {}
+        )
+        for k, v in (candidate_domains or {}).items():
+            if k.strip() and v.strip():
+                self._candidate_domains[k.strip().lower()] = v.strip().lower()
         normalized_candidates: list[str] = []
         for raw_candidate in candidate_slugs or []:
             entry = raw_candidate.strip().lower()
@@ -189,12 +310,30 @@ class HiringAtsConnector(BaseConnector):
                         "job_url": str(story_url),
                         "days_open": days_open,
                         "ats_provider": "hn_algolia",
+                        "platform": "hacker_news",
                         "hn_object_id": object_id,
                     },
                     captured_at=posted_at or now,
                 )
             )
         return payloads
+
+    @staticmethod
+    def _build_org_profile(
+        company_label: str, domain_hint: str | None, title: str
+    ) -> dict[str, Any]:
+        lower = title.lower()
+        return {
+            "company_name": company_label,
+            "domain_hint": domain_hint,
+            "is_b2b_saas": True,
+            "tech_stack": {
+                "is_b2b_saas": True,
+                "aws": "aws" in lower or "cloud" in lower,
+                "github": "github" in lower or "ci/cd" in lower or "devops" in lower,
+                "terraform": "terraform" in lower or "iac" in lower or "infra" in lower,
+            },
+        }
 
     async def _fetch_greenhouse_board(
         self,
@@ -204,7 +343,7 @@ class HiringAtsConnector(BaseConnector):
     ) -> list[RawSignalPayload]:
         try:
             resp = await client.get(
-                f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
+                f"https://api.greenhouse.io/v1/boards/{slug}/jobs"
             )
             if resp.status_code != 200:
                 return []
@@ -245,7 +384,11 @@ class HiringAtsConnector(BaseConnector):
                         "job_url": str(job_url),
                         "days_open": days_open,
                         "ats_provider": "greenhouse",
+                        "platform": "greenhouse",
                         "board_slug": slug,
+                        "org_profile": self._build_org_profile(
+                            company_label, domain_hint, title
+                        ),
                     },
                     captured_at=posted_at or now,
                 )
@@ -299,7 +442,11 @@ class HiringAtsConnector(BaseConnector):
                         "job_url": str(job_url),
                         "days_open": days_open,
                         "ats_provider": "ashby",
+                        "platform": "ashby",
                         "board_slug": slug,
+                        "org_profile": self._build_org_profile(
+                            company_label, domain_hint, title
+                        ),
                     },
                     captured_at=posted_at or now,
                 )
@@ -352,7 +499,11 @@ class HiringAtsConnector(BaseConnector):
                         "job_url": str(job_url),
                         "days_open": days_open,
                         "ats_provider": "lever",
+                        "platform": "lever",
                         "board_slug": slug,
+                        "org_profile": self._build_org_profile(
+                            company_label, domain_hint, title
+                        ),
                     },
                     captured_at=posted_at or now,
                 )
@@ -371,17 +522,36 @@ class HiringAtsConnector(BaseConnector):
         lever_targets = list(dict.fromkeys([*self._lever_slugs, *self._candidate_slugs]))
 
         payloads: list[RawSignalPayload] = []
+        sem = asyncio.Semaphore(10)
+
+        async def _guarded(coro: Any) -> list[RawSignalPayload]:
+            async with sem:
+                return await coro
+
         async with httpx.AsyncClient(
             transport=self._transport,
             timeout=self._timeout,
             headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
+            follow_redirects=True,
         ) as client:
-            for slug in greenhouse_targets:
-                payloads.extend(await self._fetch_greenhouse_board(client, slug, now))
-            for slug in ashby_targets:
-                payloads.extend(await self._fetch_ashby_board(client, slug, now))
-            for slug in lever_targets:
-                payloads.extend(await self._fetch_lever_board(client, slug, now))
-            payloads.extend(await self._fetch_hn_algolia(client, since_utc, now))
+            tasks = [
+                *[
+                    _guarded(self._fetch_greenhouse_board(client, slug, now))
+                    for slug in greenhouse_targets
+                ],
+                *[
+                    _guarded(self._fetch_ashby_board(client, slug, now))
+                    for slug in ashby_targets
+                ],
+                *[
+                    _guarded(self._fetch_lever_board(client, slug, now))
+                    for slug in lever_targets
+                ],
+                self._fetch_hn_algolia(client, since_utc, now),
+            ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for res in results:
+                if isinstance(res, list):
+                    payloads.extend(res)
 
         return payloads

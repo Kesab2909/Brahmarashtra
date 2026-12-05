@@ -117,6 +117,8 @@ _SOURCE_ALIASES: dict[str, str] = {
     "compliance_ct": "crt_trust",
     "ashbyhq": "ashby",
     "f5bot_lobsters": "lobsters",
+    "aws_partner_finder": "aws_partners",
+    "sec_form_d": "funding_intel",
 }
 
 _ACQUISITION_CHANNEL_CODE_MAP: dict[str, str] = {
@@ -133,6 +135,23 @@ _DOMAIN_URL_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("github", ("github.com",)),
     ("reddit", ("reddit.com",)),
     ("hacker_news", ("news.ycombinator.com", "hacker-news", "hackernews")),
+    ("lobsters", ("lobste.rs",)),
+    ("ashby", ("ashbyhq.com",)),
+    ("greenhouse", ("greenhouse.io",)),
+    ("lever", ("lever.co",)),
+    ("remotive", ("remotive.com", "remotive.io")),
+    ("remoteok", ("remoteok.com", "remoteok.io")),
+    ("weworkremotely", ("weworkremotely.com",)),
+    ("workingnomads", ("workingnomads.com",)),
+    ("devo_zone", ("devo.zone",)),
+    ("startup_jobs", ("startup.jobs",)),
+    ("foorilla", ("foorilla.com",)),
+    ("remoterocketship", ("remoterocketship.com",)),
+    ("jobsforge", ("jobsforge.io",)),
+    ("workatastartup", ("workatastartup.com",)),
+    ("kolabtree", ("kolabtree.com",)),
+    ("funding_intel", ("sec.gov", "ycombinator.com/companies")),
+    ("aws_partners", ("partners.amazonaws.com", "partners.aws")),
     ("upwork", ("upwork.com", "upwork")),
     ("fiverr", ("fiverr.com", "fiverr")),
     ("himalayas", ("himalayas.app", "himalayas")),
@@ -298,20 +317,29 @@ def derive_opportunity_channel(
     """Derive `(channel, channel_label)` from signal/platform metadata, domain, and state."""
     all_meta = [*signals_meta, *extra_evidence_meta]
 
-    # 1. Derive from explicit signal/evidence `platform` / `source` metadata first.
+    # 1. Derive from explicit signal/evidence `platform` / `source` / `channel` / `ats_provider`.
     for item in all_meta:
         sdata = item.structured_data or {}
-        for key in ("platform", "source", "channel"):
+        for key in ("platform", "source", "channel", "ats_provider"):
             raw_val = sdata.get(key)
             if isinstance(raw_val, str) and raw_val.strip():
                 lowered = raw_val.strip().lower()
-                if lowered not in {"marketplace_imap", "marketplace_alert"}:
+                if lowered not in {"marketplace_imap", "marketplace_alert", "hiring_ats"}:
                     return normalize_channel(lowered)
+
+        # Split hiring_ats records by job URL domain if ats_provider was not recorded.
+        src_url = (item.source_url or "").lower()
+        if "ashbyhq.com" in src_url:
+            return "ashby", get_channel_label("ashby")
+        if "greenhouse.io" in src_url:
+            return "greenhouse", get_channel_label("greenhouse")
+        if "lever.co" in src_url:
+            return "lever", get_channel_label("lever")
 
         for src_name in (item.signal_source_name, item.evidence_source_name):
             if src_name and src_name.strip():
                 lowered_src = src_name.strip().lower()
-                if lowered_src != "marketplace_imap":
+                if lowered_src not in {"marketplace_imap", "hiring_ats"}:
                     return normalize_channel(lowered_src)
 
     # 2. Fall back to domain and evidence source_url rules.

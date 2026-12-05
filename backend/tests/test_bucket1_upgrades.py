@@ -895,6 +895,7 @@ def test_risk_reversal_clauses_and_daily_scheduler_wiring() -> None:
     assert set(jobs_by_id.keys()) == {
         "marketplace_imap_15m",
         "github_intel_2h",
+        "public_boards_6h",
         "daily_discovery_0600_utc",
         "daily_partner_issues_advisories_0700_utc",
     }

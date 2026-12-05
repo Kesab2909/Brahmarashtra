@@ -938,3 +938,197 @@ async def test_github_intel_search_pagination_per_page_and_sort_indexed() -> Non
     assert all(p["sort"] == "indexed" for p in captured_params)
     pages = [int(p["page"]) for p in captured_params]
     assert set(pages) == {1, 2, 3}
+
+
+@pytest.mark.asyncio
+async def test_hiring_ats_default_slugs_and_new_public_connectors() -> None:
+    """Verify 30+ default ATS slugs, urlscan CT fallback, Remotive, Lobsters, WAAS, Funding."""
+    from app.connectors.funding_intel import FundingIntelConnector
+    from app.connectors.hiring_ats import (
+        DEFAULT_ASHBY_SLUGS,
+        DEFAULT_ATS_DOMAINS,
+        DEFAULT_GREENHOUSE_SLUGS,
+        DEFAULT_LEVER_SLUGS,
+    )
+    from app.connectors.job_boards import RemotiveConnector, WorkAtAStartupConnector
+    from app.connectors.lobsters import LobstersConnector
+
+    unique_default_slugs = (
+        set(DEFAULT_ASHBY_SLUGS) | set(DEFAULT_GREENHOUSE_SLUGS) | set(DEFAULT_LEVER_SLUGS)
+    )
+    assert len(unique_default_slugs) >= 30
+    required_slugs = {
+        "notion",
+        "linear",
+        "vercel",
+        "anthropic",
+        "openai",
+        "stripe",
+        "figma",
+        "ramp",
+    }
+    assert required_slugs.issubset(unique_default_slugs)
+    assert DEFAULT_ATS_DOMAINS["linear"] == "linear.app"
+
+    now = datetime.now(UTC)
+    recent_ts = (now - timedelta(hours=6)).isoformat()
+
+    # 1) crt_trust urlscan + per-domain CertSpotter fallback when crt.sh=502 & domain=trust=403
+    def ct_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "crt.sh" in url:
+            return httpx.Response(502, text="Bad Gateway")
+        if "domain=trust" in url:
+            return httpx.Response(403, json={"code": "not_allowed_by_plan"})
+        if "urlscan.io" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "_id": "us-1",
+                            "task": {
+                                "uuid": "us-1",
+                                "domain": "trust.acmecloud.io",
+                                "time": recent_ts,
+                                "tags": [],
+                            },
+                            "page": {
+                                "domain": "trust.acmecloud.io",
+                                "tlsIssuer": "Let's Encrypt",
+                            },
+                        }
+                    ]
+                },
+            )
+        if "domain=linear.app" in url:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "cs-lin-1",
+                        "dns_names": ["trust.linear.app"],
+                        "not_before": recent_ts,
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    crt = CrtTrustConnector(
+        transport=httpx.MockTransport(ct_handler),
+        probe_domains=("linear.app",),
+    )
+    ct_payloads = await crt.fetch_new(now - timedelta(days=7))
+    assert {p.domain_hint for p in ct_payloads} == {"acmecloud.io", "linear.app"}
+
+    # 2) Remotive
+    remotive = RemotiveConnector(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={
+                    "jobs": [
+                        {
+                            "id": 101,
+                            "title": "Senior DevOps & AWS Security Engineer",
+                            "company_name": "CloudAcme",
+                            "url": "https://remotive.com/remote-jobs/devops/aws-sec-101",
+                            "publication_date": recent_ts,
+                            "tags": ["aws", "terraform"],
+                            "description": "<p>Harden GitHub Actions and AWS IAM.</p>",
+                        }
+                    ]
+                },
+            )
+        )
+    )
+    rem_payloads = await remotive.fetch_new(now - timedelta(days=7))
+    assert len(rem_payloads) == 1
+    assert rem_payloads[0].structured_data["platform"] == "remotive"
+
+    # 3) Lobsters
+    lobsters = LobstersConnector(
+        feeds=("https://lobste.rs/t/security.json",),
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json=[
+                    {
+                        "short_id": "abc123",
+                        "created_at": recent_ts,
+                        "title": "Migrating GitHub Actions to AWS OIDC & Terraform",
+                        "url": "https://secops.example.io/blog/oidc",
+                        "comments_url": "https://lobste.rs/s/abc123/migrating_oidc",
+                        "tags": ["security", "devops"],
+                        "submitter_user": "alice",
+                        "score": 12,
+                        "comment_count": 3,
+                    }
+                ],
+            )
+        ),
+    )
+    lob_payloads = await lobsters.fetch_new(now - timedelta(days=7))
+    assert len(lob_payloads) == 1
+    assert lob_payloads[0].domain_hint == "secops.example.io"
+    assert lob_payloads[0].structured_data["platform"] == "lobsters"
+
+    # 4) Work at a Startup (data-page + yc-oss)
+    waas_payload_json = (
+        '{"props":{"jobs":[{"id":55,"title":"Founding Infrastructure Engineer",'
+        '"companyName":"Flair Labs","companySlug":"flair-labs",'
+        '"roleType":"Backend","companyOneLiner":"AWS infra"}]}}'
+    )
+    import html as _html
+
+    waas_html = f'<div id="app" data-page="{_html.escape(waas_payload_json)}"></div>'
+    waas = WorkAtAStartupConnector(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, text=waas_html)
+            if "workatastartup.com" in str(req.url)
+            else httpx.Response(200, json=[])
+        )
+    )
+    waas_payloads = await waas.fetch_new(now - timedelta(days=7))
+    assert len(waas_payloads) == 1
+    assert waas_payloads[0].structured_data["platform"] == "workatastartup"
+
+    # 5) Funding Intel (SEC Form D + YC OSS)
+    def fund_handler(req: httpx.Request) -> httpx.Response:
+        if "efts.sec.gov" in str(req.url):
+            return httpx.Response(
+                200,
+                json={
+                    "hits": {
+                        "hits": [
+                            {
+                                "_source": {
+                                    "ciks": ["0001234567"],
+                                    "display_names": ["CloudPulse Inc.  (CIK 0001234567)"],
+                                    "adsh": "0001234567-26-000001",
+                                    "file_date": "2026-12-01",
+                                }
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "name": "SecureStack",
+                    "slug": "securestack",
+                    "batch": "W26",
+                    "website": "https://securestack.io",
+                    "one_liner": "Cloud security automation",
+                    "industry": "B2B",
+                    "team_size": 12,
+                }
+            ],
+        )
+
+    funding = FundingIntelConnector(transport=httpx.MockTransport(fund_handler))
+    fund_payloads = await funding.fetch_new(now - timedelta(days=30))
+    assert len(fund_payloads) == 2
+    assert all(p.structured_data["platform"] == "funding_intel" for p in fund_payloads)

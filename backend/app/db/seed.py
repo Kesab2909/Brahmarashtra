@@ -186,6 +186,44 @@ SOURCES_SEED: list[dict[str, Any]] = [
         },
         "is_active": True,
     },
+    {
+        "name": "lobsters",
+        "channel_type": ChannelType.LIVE_INTERCEPTION,
+        "config_json": {
+            "feeds": ["security", "devops", "newest"],
+            "poll_interval_minutes": 360,
+        },
+        "is_active": True,
+    },
+    {
+        "name": "funding_intel",
+        "channel_type": ChannelType.FUNDING_INTEL,
+        "config_json": {
+            "sources": ["sec_form_d", "yc_oss"],
+            "poll_interval_minutes": 1440,
+        },
+        "is_active": True,
+    },
+    *[
+        {
+            "name": board_name,
+            "channel_type": ChannelType.HIRING_INTEL,
+            "config_json": {"poll_interval_minutes": 360},
+            "is_active": True,
+        }
+        for board_name in (
+            "remotive",
+            "remoteok",
+            "weworkremotely",
+            "himalayas",
+            "workingnomads",
+            "devo_zone",
+            "workatastartup",
+            "startup_jobs",
+            "foorilla",
+            "remoterocketship",
+        )
+    ],
 ]
 
 

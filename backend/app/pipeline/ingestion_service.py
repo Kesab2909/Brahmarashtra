@@ -349,6 +349,19 @@ async def ingest_payload(
         "github_issues",
         "launch_radar",
         "github_advisories",
+        "hiring_ats",
+        "lobsters",
+        "funding_intel",
+        "remotive",
+        "remoteok",
+        "weworkremotely",
+        "himalayas",
+        "workingnomads",
+        "devo_zone",
+        "workatastartup",
+        "startup_jobs",
+        "foorilla",
+        "remoterocketship",
     }:
         existing_evidence = await db.scalar(
             select(Evidence).where(Evidence.source_url == str(payload.source_url)).limit(1)

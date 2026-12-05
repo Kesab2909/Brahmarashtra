@@ -14,6 +14,25 @@ CRT_SH_URL = "https://crt.sh/?q=trust.%25&output=json"
 CERTSPOTTER_URL = (
     "https://api.certspotter.com/v1/issuances?domain=trust&include_subdomains=true&expand=dns_names"
 )
+URLSCAN_TRUST_URL = "https://urlscan.io/api/v1/search/?q=page.domain:trust.*&size=50"
+DEFAULT_TRUST_PROBE_DOMAINS: tuple[str, ...] = (
+    "modal.com",
+    "posthog.com",
+    "clerk.com",
+    "supabase.com",
+    "linear.app",
+    "vercel.com",
+    "ramp.com",
+    "brex.com",
+    "replit.com",
+    "anthropic.com",
+    "sentry.io",
+    "snyk.io",
+    "chainguard.dev",
+    "tailscale.com",
+    "render.com",
+    "datadoghq.com",
+)
 _USER_AGENT = "ProjectBrahmastra-EngineA/0.1 (passive-ct-observer)"
 
 NOISE_DOMAINS: frozenset[str] = frozenset(
@@ -110,17 +129,97 @@ class CrtTrustConnector(BaseConnector):
     def __init__(
         self,
         transport: httpx.AsyncBaseTransport | None = None,
-        timeout: float = 25.0,
+        timeout: float = 15.0,
         endpoint: str = CRT_SH_URL,
         fallback_endpoint: str = CERTSPOTTER_URL,
+        urlscan_endpoint: str = URLSCAN_TRUST_URL,
+        probe_domains: tuple[str, ...] | list[str] | None = None,
     ) -> None:
         self._transport = transport
         self._timeout = timeout
         self._endpoint = endpoint
         self._fallback_endpoint = fallback_endpoint
+        self._urlscan_endpoint = urlscan_endpoint
+        self._probe_domains = (
+            tuple(probe_domains)
+            if probe_domains is not None
+            else (DEFAULT_TRUST_PROBE_DOMAINS if transport is None else ())
+        )
+
+    async def _fetch_urlscan_and_domain_ct(
+        self, client: httpx.AsyncClient
+    ) -> tuple[list[Any], str]:
+        """Fallback to urlscan.io `trust.*` index and per-domain CertSpotter issuances."""
+        entries: list[dict[str, Any]] = []
+        provider = "urlscan"
+
+        if self._urlscan_endpoint:
+            try:
+                resp = await client.get(self._urlscan_endpoint)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    for item in data.get("results", []) if isinstance(data, dict) else []:
+                        if not isinstance(item, dict):
+                            continue
+                        task = item.get("task") or {}
+                        page = item.get("page") or {}
+                        tags = [str(t).lower() for t in (task.get("tags") or [])]
+                        if "spoof" in tags or "phishing" in tags:
+                            continue
+                        host = str(page.get("domain") or task.get("domain") or "").strip().lower()
+                        if not host.startswith("trust."):
+                            continue
+                        # Reject multi-nested test/random subdomains like a.b.trust.x.com
+                        if len(host.split(".")) > 4:
+                            continue
+                        entries.append(
+                            {
+                                "id": task.get("uuid") or item.get("_id"),
+                                "common_name": host,
+                                "name_value": host,
+                                "not_before": task.get("time") or page.get("tlsValidFrom"),
+                                "issuer_name": page.get("tlsIssuer") or "Public CT / TLS",
+                            }
+                        )
+            except (httpx.HTTPError, ValueError):
+                pass
+
+        if self._probe_domains:
+            sem = asyncio.Semaphore(6)
+
+            async def _probe_domain(dom: str) -> list[dict[str, Any]]:
+                async with sem:
+                    try:
+                        cs_resp = await client.get(
+                            "https://api.certspotter.com/v1/issuances",
+                            params={
+                                "domain": dom,
+                                "include_subdomains": "true",
+                                "expand": "dns_names",
+                            },
+                        )
+                        if cs_resp.status_code == 200:
+                            data = cs_resp.json()
+                            if isinstance(data, list):
+                                return [e for e in data if isinstance(e, dict)]
+                    except (httpx.HTTPError, ValueError):
+                        pass
+                    return []
+
+            per_domain_results = await asyncio.gather(
+                *(_probe_domain(dom) for dom in self._probe_domains)
+            )
+            for batch in per_domain_results:
+                for entry in batch:
+                    if _extract_trust_names(entry):
+                        entries.append(entry)
+                        if provider == "urlscan":
+                            provider = "urlscan+certspotter"
+
+        return entries, provider
 
     async def _fetch_entries(self, client: httpx.AsyncClient) -> tuple[list[Any], str]:
-        """Fetch raw CT entries from crt.sh, falling back to Cert Spotter on failure."""
+        """Fetch raw CT entries from crt.sh, falling back to Cert Spotter / urlscan on failure."""
         response: httpx.Response | None = None
         last_exc: Exception | None = None
 
@@ -131,7 +230,7 @@ class CrtTrustConnector(BaseConnector):
                 last_exc = exc
                 response = None
                 if self._transport is None and attempt < 2:
-                    await asyncio.sleep(1.5 * (attempt + 1))
+                    await asyncio.sleep(1.0 * (attempt + 1))
                 continue
 
             if response.status_code == 200:
@@ -141,16 +240,22 @@ class CrtTrustConnector(BaseConnector):
             if response.status_code not in {429, 502, 503, 504} or attempt == 2:
                 break
             if self._transport is None:
-                await asyncio.sleep(1.5 * (attempt + 1))
+                await asyncio.sleep(1.0 * (attempt + 1))
 
         should_fallback = last_exc is not None or (
-            response is not None and response.status_code in {502, 503, 504}
+            response is not None and response.status_code in {429, 502, 503, 504}
         )
         if should_fallback and self._fallback_endpoint:
-            fb_resp = await client.get(self._fallback_endpoint)
-            fb_resp.raise_for_status()
-            fb_data = fb_resp.json()
-            return (fb_data if isinstance(fb_data, list) else []), "certspotter"
+            try:
+                fb_resp = await client.get(self._fallback_endpoint)
+                if fb_resp.status_code == 200:
+                    fb_data = fb_resp.json()
+                    return (fb_data if isinstance(fb_data, list) else []), "certspotter"
+            except httpx.HTTPError:
+                pass
+
+        if should_fallback:
+            return await self._fetch_urlscan_and_domain_ct(client)
 
         if response is not None:
             response.raise_for_status()
@@ -170,7 +275,19 @@ class CrtTrustConnector(BaseConnector):
             headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
         ) as client:
             entries, ct_provider = await self._fetch_entries(client)
+            payloads = self._build_payloads(entries, ct_provider, cutoff, now)
+            if not payloads and ct_provider == "crt.sh" and self._transport is None:
+                fb_entries, fb_provider = await self._fetch_urlscan_and_domain_ct(client)
+                payloads = self._build_payloads(fb_entries, fb_provider, cutoff, now)
+        return payloads
 
+    def _build_payloads(
+        self,
+        entries: list[Any],
+        ct_provider: str,
+        cutoff: datetime,
+        now: datetime,
+    ) -> list[RawSignalPayload]:
         payloads: list[RawSignalPayload] = []
         seen_domains: set[str] = set()
 
@@ -184,8 +301,14 @@ class CrtTrustConnector(BaseConnector):
                 continue
 
             for trust_host in _extract_trust_names(entry):
+                if len(trust_host.split(".")) < 3:
+                    continue
                 root_domain = normalize_domain(trust_host)
-                if root_domain is None or _is_noise_domain(trust_host, root_domain):
+                if (
+                    root_domain is None
+                    or root_domain == trust_host
+                    or _is_noise_domain(trust_host, root_domain)
+                ):
                     continue
                 if root_domain in seen_domains:
                     continue
@@ -196,6 +319,10 @@ class CrtTrustConnector(BaseConnector):
                 if crt_id is not None and ct_provider == "crt.sh":
                     source_url = f"https://crt.sh/?id={crt_id}"
                 elif crt_id is not None and ct_provider == "certspotter":
+                    source_url = f"https://api.certspotter.com/v1/issuances/{crt_id}"
+                elif crt_id is not None and "urlscan" in ct_provider and "-" in str(crt_id):
+                    source_url = f"https://urlscan.io/result/{crt_id}/"
+                elif crt_id is not None and "certspotter" in ct_provider:
                     source_url = f"https://api.certspotter.com/v1/issuances/{crt_id}"
                 else:
                     source_url = f"https://{trust_host}"

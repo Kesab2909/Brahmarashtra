@@ -72,6 +72,13 @@ const STATUS_OPTIONS: Array<OpportunityStatus | ""> = [
   "DISQUALIFIED",
 ];
 
+const INTERNAL_WRAPPER_CHANNELS = new Set([
+  "marketplace",
+  "marketplace_alert",
+  "marketplace_imap",
+  "live_discussion",
+]);
+
 const FALLBACK_CHANNEL_LABELS: Record<string, string> = {
   github: "GitHub",
   reddit: "Reddit",
@@ -312,6 +319,12 @@ function OpportunityFeedContent() {
             .replace(/\b\w/g, (ch) => ch.toUpperCase()),
         count: channelCounts[slug] ?? 0,
       }))
+      .filter(
+        (tab) =>
+          tab.count > 0 ||
+          tab.slug === channelFilter ||
+          !INTERNAL_WRAPPER_CHANNELS.has(tab.slug),
+      )
       .sort(
         (a, b) =>
           b.count - a.count ||

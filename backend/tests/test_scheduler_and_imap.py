@@ -348,6 +348,7 @@ async def test_scheduler_registers_all_schedules_and_respects_test_env(
     assert job_ids == {
         "marketplace_imap_15m",
         "github_intel_2h",
+        "public_boards_6h",
         "daily_discovery_0600_utc",
         "daily_partner_issues_advisories_0700_utc",
     }

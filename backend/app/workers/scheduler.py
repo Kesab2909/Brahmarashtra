@@ -15,11 +15,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.connectors.base import BaseConnector
 from app.connectors.crt_trust import CrtTrustConnector
+from app.connectors.funding_intel import FundingIntelConnector
 from app.connectors.github_advisories import GitHubAdvisoriesConnector
 from app.connectors.github_intel import GitHubIntelConnector
 from app.connectors.github_issues import GitHubIssuesConnector
 from app.connectors.hiring_ats import HiringAtsConnector, derive_candidate_slugs
+from app.connectors.job_boards import (
+    DevoZoneConnector,
+    FoorillaConnector,
+    HimalayasConnector,
+    RemoteOkConnector,
+    RemoteRocketshipConnector,
+    RemotiveConnector,
+    StartupJobsConnector,
+    WeWorkRemotelyConnector,
+    WorkAtAStartupConnector,
+    WorkingNomadsConnector,
+)
 from app.connectors.launch_radar import LaunchRadarConnector
+from app.connectors.lobsters import LobstersConnector
 from app.connectors.marketplace_imap import MarketplaceImapConnector
 from app.connectors.partner_dir import PartnerDirConnector
 from app.db.models import Company, JobQueue, JobStatus
@@ -40,31 +54,44 @@ def notify_worker() -> None:
         _worker_wake_event.set()
 
 
+_STATIC_CONNECTORS: dict[str, type[BaseConnector]] = {
+    "marketplace_imap": MarketplaceImapConnector,
+    "crt_trust": CrtTrustConnector,
+    "github_intel": GitHubIntelConnector,
+    "github_issues": GitHubIssuesConnector,
+    "partner_dir": PartnerDirConnector,
+    "launch_radar": LaunchRadarConnector,
+    "github_advisories": GitHubAdvisoriesConnector,
+    "lobsters": LobstersConnector,
+    "funding_intel": FundingIntelConnector,
+    "remotive": RemotiveConnector,
+    "remoteok": RemoteOkConnector,
+    "weworkremotely": WeWorkRemotelyConnector,
+    "himalayas": HimalayasConnector,
+    "workingnomads": WorkingNomadsConnector,
+    "devo_zone": DevoZoneConnector,
+    "workatastartup": WorkAtAStartupConnector,
+    "startup_jobs": StartupJobsConnector,
+    "foorilla": FoorillaConnector,
+    "remoterocketship": RemoteRocketshipConnector,
+}
+
+
 async def _build_connector_for_job(
     db: AsyncSession, job_type: str, payload: dict[str, Any]
 ) -> BaseConnector:
     """Instantiate the connector matching `job_type` or `payload['connector']`."""
-    name = str(payload.get("connector") or job_type)
-    if name in {"marketplace_imap", "connector_marketplace_imap"}:
-        return MarketplaceImapConnector()
-    if name in {"crt_trust", "connector_crt_trust"}:
-        return CrtTrustConnector()
-    if name in {"github_intel", "connector_github_intel"}:
-        return GitHubIntelConnector()
-    if name in {"github_issues", "connector_github_issues"}:
-        return GitHubIssuesConnector()
-    if name in {"hiring_ats", "connector_hiring_ats"}:
+    raw_name = str(payload.get("connector") or job_type)
+    name = raw_name.removeprefix("connector_")
+    if name == "hiring_ats":
         stmt = select(Company.canonical_domain).where(Company.is_disqualified.is_(False))
-        domains = [d for d in (await db.scalars(stmt)).scalars().all() if d]
+        domains = [d for d in (await db.scalars(stmt)).all() if d]
         slugs, domain_map = derive_candidate_slugs(domains)
         return HiringAtsConnector(candidate_slugs=slugs, candidate_domains=domain_map)
-    if name in {"partner_dir", "connector_partner_dir"}:
-        return PartnerDirConnector()
-    if name in {"launch_radar", "connector_launch_radar"}:
-        return LaunchRadarConnector()
-    if name in {"github_advisories", "connector_github_advisories"}:
-        return GitHubAdvisoriesConnector()
-    raise ValueError(f"Unsupported job connector '{name}'")
+    factory = _STATIC_CONNECTORS.get(name)
+    if factory is not None:
+        return factory()
+    raise ValueError(f"Unsupported job connector '{raw_name}'")
 
 
 async def execute_claimed_job(db: AsyncSession, job: JobQueue) -> dict[str, int]:
@@ -204,17 +231,46 @@ async def enqueue_github_intel_job(session_factory=AsyncSessionLocal) -> None:
     notify_worker()
 
 
+_PUBLIC_BOARD_CONNECTORS: tuple[str, ...] = (
+    "crt_trust",
+    "lobsters",
+    "remotive",
+    "remoteok",
+    "weworkremotely",
+    "himalayas",
+    "workingnomads",
+    "devo_zone",
+    "workatastartup",
+    "startup_jobs",
+    "foorilla",
+    "remoterocketship",
+)
+
+
 async def enqueue_daily_discovery_jobs(session_factory=AsyncSessionLocal) -> None:
-    """Enqueue daily 06:00 UTC crt_trust and hiring_ats sweeps."""
+    """Enqueue daily 06:00 UTC crt_trust, hiring_ats, and funding_intel sweeps."""
     async with session_factory() as db:
-        for job_type, connector_name in (
-            ("connector_crt_trust", "crt_trust"),
-            ("connector_hiring_ats", "hiring_ats"),
+        for job_type, connector_name, since_hours in (
+            ("connector_crt_trust", "crt_trust", 24 * 7),
+            ("connector_hiring_ats", "hiring_ats", 24 * 7),
+            ("connector_funding_intel", "funding_intel", 24 * 30),
         ):
             await enqueue_job(
                 db,
                 job_type,
-                {"connector": connector_name, "since_hours": 24 * 7},
+                {"connector": connector_name, "since_hours": since_hours},
+            )
+    notify_worker()
+
+
+async def enqueue_public_board_jobs(session_factory=AsyncSessionLocal) -> None:
+    """Enqueue 6-hour public-API, RSS, web job-board, and community sweeps."""
+    async with session_factory() as db:
+        for name in _PUBLIC_BOARD_CONNECTORS:
+            await enqueue_job(
+                db,
+                f"connector_{name}",
+                {"connector": name, "since_hours": 24 * 7},
             )
     notify_worker()
 
@@ -239,12 +295,20 @@ async def enqueue_daily_partner_and_issue_jobs(
 
 
 async def enqueue_startup_sync_jobs(session_factory=AsyncSessionLocal) -> None:
-    """Seed registry and trigger immediate partner, live-issue, launch, and IMAP sync."""
-    startup_specs = (
-        ("connector_partner_dir", "partner_dir", 24 * 7),
-        ("connector_github_issues", "github_issues", 24 * 7),
-        ("connector_launch_radar", "launch_radar", 24 * 14),
-        ("connector_marketplace_imap", "marketplace_imap", 24 * 7),
+    """Seed registry and trigger immediate sync across all non-IMAP & IMAP connectors."""
+    startup_specs: tuple[tuple[str, str, int, dict[str, Any]], ...] = (
+        ("connector_partner_dir", "partner_dir", 24 * 7, {}),
+        ("connector_github_intel", "github_intel", 24 * 7, {"limit": 25}),
+        ("connector_github_issues", "github_issues", 24 * 7, {}),
+        ("connector_github_advisories", "github_advisories", 24 * 7, {}),
+        ("connector_launch_radar", "launch_radar", 24 * 14, {}),
+        ("connector_hiring_ats", "hiring_ats", 24 * 7, {}),
+        ("connector_funding_intel", "funding_intel", 24 * 30, {}),
+        *[
+            (f"connector_{name}", name, 24 * 7, {})
+            for name in _PUBLIC_BOARD_CONNECTORS
+        ],
+        ("connector_marketplace_imap", "marketplace_imap", 24 * 7, {}),
     )
     async with session_factory() as db:
         await seed_registry(db)
@@ -259,12 +323,12 @@ async def enqueue_startup_sync_jobs(session_factory=AsyncSessionLocal) -> None:
                 )
             ).all()
         )
-        for job_type, connector_name, since_hours in startup_specs:
+        for job_type, connector_name, since_hours, extra_payload in startup_specs:
             if job_type not in active_types:
                 await enqueue_job(
                     db,
                     job_type,
-                    {"connector": connector_name, "since_hours": since_hours},
+                    {"connector": connector_name, "since_hours": since_hours, **extra_payload},
                 )
     notify_worker()
 
@@ -283,6 +347,13 @@ def create_scheduler(session_factory=AsyncSessionLocal) -> AsyncIOScheduler:
         enqueue_github_intel_job,
         trigger=IntervalTrigger(hours=2, timezone=UTC),
         id="github_intel_2h",
+        replace_existing=True,
+        kwargs={"session_factory": session_factory},
+    )
+    scheduler.add_job(
+        enqueue_public_board_jobs,
+        trigger=IntervalTrigger(hours=6, timezone=UTC),
+        id="public_boards_6h",
         replace_existing=True,
         kwargs={"session_factory": session_factory},
     )

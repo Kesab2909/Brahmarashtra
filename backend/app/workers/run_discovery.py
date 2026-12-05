@@ -9,11 +9,25 @@ from sqlalchemy import select
 
 from app.connectors.base import BaseConnector
 from app.connectors.crt_trust import CrtTrustConnector
+from app.connectors.funding_intel import FundingIntelConnector
 from app.connectors.github_advisories import GitHubAdvisoriesConnector
 from app.connectors.github_intel import GitHubIntelConnector
 from app.connectors.github_issues import GitHubIssuesConnector
 from app.connectors.hiring_ats import HiringAtsConnector, derive_candidate_slugs
+from app.connectors.job_boards import (
+    DevoZoneConnector,
+    FoorillaConnector,
+    HimalayasConnector,
+    RemoteOkConnector,
+    RemoteRocketshipConnector,
+    RemotiveConnector,
+    StartupJobsConnector,
+    WeWorkRemotelyConnector,
+    WorkAtAStartupConnector,
+    WorkingNomadsConnector,
+)
 from app.connectors.launch_radar import LaunchRadarConnector
+from app.connectors.lobsters import LobstersConnector
 from app.connectors.marketplace_imap import MarketplaceImapConnector
 from app.connectors.partner_dir import PartnerDirConnector
 from app.db.models import Company, Opportunity, PriorityTier
@@ -24,13 +38,25 @@ from app.pipeline.scorer import score_opportunity
 
 CONNECTOR_FACTORIES: dict[str, type[BaseConnector]] = {
     "crt_trust": CrtTrustConnector,
+    "devo_zone": DevoZoneConnector,
+    "foorilla": FoorillaConnector,
+    "funding_intel": FundingIntelConnector,
     "github_advisories": GitHubAdvisoriesConnector,
     "github_intel": GitHubIntelConnector,
     "github_issues": GitHubIssuesConnector,
+    "himalayas": HimalayasConnector,
     "hiring_ats": HiringAtsConnector,
     "launch_radar": LaunchRadarConnector,
+    "lobsters": LobstersConnector,
     "marketplace_imap": MarketplaceImapConnector,
     "partner_dir": PartnerDirConnector,
+    "remoteok": RemoteOkConnector,
+    "remoterocketship": RemoteRocketshipConnector,
+    "remotive": RemotiveConnector,
+    "startup_jobs": StartupJobsConnector,
+    "weworkremotely": WeWorkRemotelyConnector,
+    "workatastartup": WorkAtAStartupConnector,
+    "workingnomads": WorkingNomadsConnector,
 }
 
 

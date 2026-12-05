@@ -291,6 +291,64 @@ def _meta(
         ),
         (
             {
+                "signals_meta": [
+                    _meta(
+                        signal_source_name="hiring_ats",
+                        source_url="https://jobs.ashbyhq.com/linear/123",
+                        structured_data={"ats_provider": "ashby"},
+                    )
+                ],
+                "canonical_domain": "linear.app",
+                "state": OpportunityState.COMMERCIAL_TRIGGER,
+            },
+            ("ashby", "Ashby"),
+        ),
+        (
+            {
+                "signals_meta": [
+                    _meta(
+                        signal_source_name="hiring_ats",
+                        source_url="https://boards.greenhouse.io/vercel/jobs/456",
+                        structured_data={"ats_provider": "greenhouse"},
+                    )
+                ],
+                "canonical_domain": "vercel.com",
+                "state": OpportunityState.COMMERCIAL_TRIGGER,
+            },
+            ("greenhouse", "Greenhouse"),
+        ),
+        (
+            {
+                "signals_meta": [
+                    _meta(
+                        signal_source_name="hiring_ats",
+                        source_url="https://jobs.lever.co/spotify/789",
+                        structured_data={"ats_provider": "lever"},
+                    )
+                ],
+                "canonical_domain": "spotify.com",
+                "state": OpportunityState.COMMERCIAL_TRIGGER,
+            },
+            ("lever", "Lever"),
+        ),
+        (
+            {
+                "signals_meta": [_meta(signal_source_name="remotive")],
+                "canonical_domain": "acme.io",
+                "state": OpportunityState.COMMERCIAL_TRIGGER,
+            },
+            ("remotive", "Remotive"),
+        ),
+        (
+            {
+                "signals_meta": [_meta(signal_source_name="lobsters")],
+                "canonical_domain": "lobste.rs",
+                "state": OpportunityState.ACTIVE_SEEKER,
+            },
+            ("lobsters", "Lobsters"),
+        ),
+        (
+            {
                 "signals_meta": [_meta(signal_source_name="custom_discord_feed")],
                 "canonical_domain": "discordlead.io",
                 "state": OpportunityState.ACTIVE_SEEKER,

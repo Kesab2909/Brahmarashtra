@@ -118,6 +118,21 @@ const CHANNEL_BADGE_STYLES: Record<string, string> = {
   crt_trust: "border-blue-500/40 bg-blue-500/15 text-blue-300",
   hiring_ats: "border-lime-500/40 bg-lime-500/15 text-lime-300",
   launch_radar: "border-yellow-500/40 bg-yellow-500/15 text-yellow-300",
+  ashby: "border-indigo-400/40 bg-indigo-500/15 text-indigo-200",
+  greenhouse: "border-emerald-400/40 bg-emerald-500/15 text-emerald-200",
+  lever: "border-teal-400/40 bg-teal-500/15 text-teal-200",
+  remotive: "border-cyan-400/40 bg-cyan-500/15 text-cyan-200",
+  remoteok: "border-rose-400/40 bg-rose-500/15 text-rose-200",
+  weworkremotely: "border-red-400/40 bg-red-500/15 text-red-200",
+  workingnomads: "border-amber-400/40 bg-amber-500/15 text-amber-200",
+  devo_zone: "border-violet-400/40 bg-violet-500/15 text-violet-200",
+  startup_jobs: "border-lime-400/40 bg-lime-500/15 text-lime-200",
+  workatastartup: "border-orange-400/40 bg-orange-500/15 text-orange-200",
+  foorilla: "border-sky-400/40 bg-sky-500/15 text-sky-200",
+  remoterocketship: "border-purple-400/40 bg-purple-500/15 text-purple-200",
+  lobsters: "border-red-500/40 bg-red-500/15 text-red-300",
+  funding_intel: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+  aws_partners: "border-amber-500/40 bg-amber-500/15 text-amber-300",
 };
 
 export function ChannelBadge({
