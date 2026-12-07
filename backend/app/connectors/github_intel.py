@@ -39,106 +39,106 @@ DEFAULT_TRACK_A_ISSUE_QUERIES: tuple[tuple[str, str], ...] = (
     (
         "hiring_freelance",
         'is:issue is:open ("hiring" OR "freelance" OR "contractor" OR "consultant" '
-        'OR "bounty" OR "paid" OR "audit") '
-        '("AWS" OR "Terraform" OR "Kubernetes" OR "OIDC" OR "DevSecOps" '
-        'OR "CI/CD" OR "PostgreSQL" OR "Security")',
+        'OR "bounty" OR "paid" OR "audit" OR "vCISO") '
+        '("GitHub Actions" OR "OIDC" OR "Terraform" OR "Kubernetes" OR "eBPF" '
+        'OR "DevSecOps" OR "Zizmor" OR "Checkov" OR "Trivy" OR "SOC 2")',
     ),
     (
         "internship",
         'is:issue is:open ("internship" OR "intern" OR "summer 2027" OR "co-op") '
-        '("infrastructure" OR "cloud" OR "security" OR "kubernetes" OR "devops" OR "systems")',
+        '("Cloud Security" OR "Kubernetes" OR "eBPF" OR "DevSecOps" '
+        'OR "Platform Engineering" OR "Linux Kernel")',
     ),
 )
 
 DEFAULT_TRACK_B_REMEDIATION_QUERIES: tuple[tuple[str, str, str, str, str], ...] = (
     (
-        "oidc_iam",
-        'is:open ("AWS_ACCESS_KEY_ID" OR "rotate IAM keys" OR "OIDC" '
-        'OR "sts:AssumeRoleWithWebIdentity" OR "GitHub Actions security" OR "SOC 2") '
-        '("AWS" OR "IAM" OR "GitHub Actions")',
+        "cicd_hardening",
+        'is:open ("Zizmor" OR "Checkov" OR "Trivy" OR "Gitleaks" OR "SHA Pinning" '
+        'OR "OIDC" OR "AWS_ACCESS_KEY_ID" OR "Static AWS Keys") '
+        '("GitHub Actions" OR "AWS IAM" OR "CI/CD Security" OR "Pipeline Hardening")',
         "github_remediation_oidc_pain",
-        "GitHub OIDC/IAM Pain",
+        "GitHub CI/CD & OIDC Hardening",
         "AWS-CICD-Security-Baseline",
     ),
     (
-        "pitr_dr",
-        'is:open ("PITR" OR "point-in-time recovery" OR "RDS backup" '
-        'OR "Postgres failover" OR "disaster recovery" OR "RPO/RTO")',
-        "github_remediation_pitr_pain",
-        "GitHub PITR/DR Pain",
-        "VaultSweep DR",
+        "compliance_vciso",
+        'is:open ("SOC 2" OR "Vanta" OR "Drata" OR "Compliance Automation" OR "vCISO") '
+        '("AWS" OR "Cloud Security" OR "Terraform" OR "GitHub Actions" OR "audit")',
+        "github_remediation_compliance_pain",
+        "GitHub Compliance / SOC 2 Pain",
+        "AWS-CICD-Security-Baseline",
     ),
     (
-        "k8s_tf_hardening",
-        'is:open ("terraform drift" OR "EKS security" OR "IAM least privilege" '
-        'OR "CI/CD hardening")',
+        "runtime_ebpf",
+        'is:open ("eBPF" OR "Linux Kernel" OR "Container Sandbox" OR "netns" '
+        'OR "nftables" OR "Prompt Injection Containment" OR "AI Agent Security" '
+        'OR "Runtime Security") ("Go" OR "Golang" OR "Kubernetes" OR "Docker" OR "Security")',
+        "github_remediation_runtime_sandbox",
+        "GitHub Runtime & eBPF Security",
+        "AgentSandbox Runtime",
+    ),
+    (
+        "k8s_gitops_tf",
+        'is:open ("Kubernetes" OR "Helm" OR "ArgoCD" OR "GitOps" OR "Terraform" '
+        'OR "Platform Engineering") ("hardening" OR "remediation" OR "audit" '
+        'OR "least privilege" OR "drift")',
         "github_remediation_k8s_tf_pain",
-        "GitHub K8s/Terraform Hardening",
+        "GitHub K8s/GitOps Hardening",
         "AWS-CICD-Security-Baseline",
     ),
 )
 
 _TRACK_B_PAIN_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
-    "oidc_iam": (
+    "cicd_hardening": (
         (
             "AWS_ACCESS_KEY_ID",
-            re.compile(r"\bAWS_ACCESS_KEY_ID\b|aws-access-key-id", re.IGNORECASE),
-        ),
-        (
-            "rotate IAM keys",
-            re.compile(
-                r"\brotate\s+iam\s+keys?\b|\blong[- ]lived\s+(?:aws|iam)\s+keys?\b",
-                re.IGNORECASE,
-            ),
+            re.compile(r"\bAWS_ACCESS_KEY_ID\b|static\s+aws\s+keys?", re.IGNORECASE),
         ),
         ("OIDC", re.compile(r"\boidc\b|\bopenid\s+connect\b", re.IGNORECASE)),
+        ("Zizmor", re.compile(r"\bzizmor\b", re.IGNORECASE)),
+        ("Checkov", re.compile(r"\bcheckov\b", re.IGNORECASE)),
+        ("Trivy", re.compile(r"\btrivy\b", re.IGNORECASE)),
+        ("Gitleaks", re.compile(r"\bgitleaks\b", re.IGNORECASE)),
+        ("SHA Pinning", re.compile(r"\bsha[- ]pinning\b", re.IGNORECASE)),
         (
-            "sts:AssumeRoleWithWebIdentity",
+            "Pipeline Hardening",
             re.compile(
-                r"sts:AssumeRoleWithWebIdentity|assume[-_ ]?role[-_ ]?with[-_ ]?web[-_ ]?identity",
+                r"\bpipeline\s+hardening\b|\bci/?cd\s+security\b|\bsupply\s+chain\s+security\b",
                 re.IGNORECASE,
             ),
         ),
-        (
-            "GitHub Actions security",
-            re.compile(
-                r"\bgithub\s+actions?\s+security\b|\bgithub\s+actions?\b",
-                re.IGNORECASE,
-            ),
-        ),
+        ("GitHub Actions", re.compile(r"\bgithub\s+actions?\b", re.IGNORECASE)),
+        ("AWS IAM", re.compile(r"\baws\s+iam\b|\biam\b", re.IGNORECASE)),
+    ),
+    "compliance_vciso": (
         ("SOC 2", re.compile(r"\bsoc\s*2\b", re.IGNORECASE)),
+        ("Vanta", re.compile(r"\bvanta\b", re.IGNORECASE)),
+        ("Drata", re.compile(r"\bdrata\b", re.IGNORECASE)),
+        ("Compliance Automation", re.compile(r"\bcompliance\s+automation\b", re.IGNORECASE)),
+        ("vCISO", re.compile(r"\bvciso\b", re.IGNORECASE)),
+        ("Security Guardrails", re.compile(r"\bsecurity\s+guardrails\b", re.IGNORECASE)),
     ),
-    "pitr_dr": (
-        ("PITR", re.compile(r"\bpitr\b", re.IGNORECASE)),
+    "runtime_ebpf": (
+        ("eBPF", re.compile(r"\bebpf\b", re.IGNORECASE)),
+        ("Linux Kernel", re.compile(r"\blinux\s+kernel\b", re.IGNORECASE)),
+        ("Container Sandbox", re.compile(r"\bcontainer\s+sandbox(?:ing|es)?\b", re.IGNORECASE)),
+        ("netns", re.compile(r"\bnetns\b", re.IGNORECASE)),
+        ("nftables", re.compile(r"\bnftables\b", re.IGNORECASE)),
         (
-            "point-in-time recovery",
-            re.compile(r"\bpoint[- ]in[- ]time\s+recovery\b", re.IGNORECASE),
+            "Prompt Injection Containment",
+            re.compile(r"\bprompt\s+injection\s+containment\b", re.IGNORECASE),
         ),
-        ("RDS backup", re.compile(r"\brds\s+backup\b|\brds\b", re.IGNORECASE)),
-        (
-            "Postgres failover",
-            re.compile(
-                r"\bpostgres(?:ql)?\s+failover\b|\bpostgres(?:ql)?\b",
-                re.IGNORECASE,
-            ),
-        ),
-        ("disaster recovery", re.compile(r"\bdisaster\s+recovery\b", re.IGNORECASE)),
-        ("RPO/RTO", re.compile(r"\brpo/?rto\b|\brpo\b|\brto\b", re.IGNORECASE)),
+        ("AI Agent Security", re.compile(r"\bai\s+agent\s+security\b", re.IGNORECASE)),
+        ("Runtime Security", re.compile(r"\bruntime\s+security\b", re.IGNORECASE)),
     ),
-    "k8s_tf_hardening": (
-        ("terraform drift", re.compile(r"\bterraform\s+drift\b|\biac\s+drift\b", re.IGNORECASE)),
-        ("EKS security", re.compile(r"\beks\s+security\b|\beks\b|\bkubernetes\b", re.IGNORECASE)),
-        (
-            "IAM least privilege",
-            re.compile(r"\biam\s+least\s+privilege\b|\bleast[- ]privilege\b", re.IGNORECASE),
-        ),
-        (
-            "CI/CD hardening",
-            re.compile(
-                r"\bci/?cd\s+hardening\b|\bsupply[- ]chain\s+hardening\b",
-                re.IGNORECASE,
-            ),
-        ),
+    "k8s_gitops_tf": (
+        ("Kubernetes", re.compile(r"\bkubernetes\b", re.IGNORECASE)),
+        ("Helm", re.compile(r"\bhelm\b", re.IGNORECASE)),
+        ("ArgoCD", re.compile(r"\bargo\s*cd\b", re.IGNORECASE)),
+        ("GitOps", re.compile(r"\bgitops\b", re.IGNORECASE)),
+        ("Terraform", re.compile(r"\bterraform\b", re.IGNORECASE)),
+        ("Platform Engineering", re.compile(r"\bplatform\s+engineering\b", re.IGNORECASE)),
     ),
 }
 
@@ -452,7 +452,7 @@ class GitHubIntelConnector(BaseConnector):
         timeout: float = 20.0,
         max_results_per_query: int = 10,
         include_advisories: bool = True,
-        queries: tuple[str, ...] = DEFAULT_WORKFLOW_QUERIES,
+        queries: tuple[str, ...] | None = None,
         enable_lead_intel: bool = True,
     ) -> None:
         self._token = settings.GITHUB_TOKEN if token is None else token
@@ -675,6 +675,8 @@ class GitHubIntelConnector(BaseConnector):
     def _build_effective_queries(
         self, advisory_payloads: list[RawSignalPayload]
     ) -> list[str]:
+        if not self._queries:
+            return []
         if self._queries != DEFAULT_WORKFLOW_QUERIES:
             return list(self._queries)
 
@@ -868,6 +870,7 @@ class GitHubIntelConnector(BaseConnector):
                 source_name=self.source_name,
                 signal_type="github_hiring_discussion",
                 evidence_scope=EvidenceScope.PUBLIC_FORUM_POST.value,
+                source_url=html_url,
                 title=title,
                 excerpt=f"[GITHUB DISCUSSION] {title} ({full_name})",
                 body=body_text[:1200],
@@ -1000,6 +1003,7 @@ class GitHubIntelConnector(BaseConnector):
                     source_name=self.source_name,
                     signal_type="github_hiring_issue",
                     evidence_scope=EvidenceScope.PUBLIC_REPO_INDICATOR.value,
+                    source_url=html_url,
                     title=title,
                     excerpt=f"[GITHUB ISSUE] {title} ({full_name})",
                     body=body[:1200],
@@ -1171,6 +1175,7 @@ class GitHubIntelConnector(BaseConnector):
                     source_name=self.source_name,
                     signal_type=signal_type,
                     evidence_scope=EvidenceScope.PUBLIC_REPO_INDICATOR.value,
+                    source_url=html_url,
                     title=title,
                     excerpt=f"[GITHUB REMEDIATION] {title}",
                     body=body[:1200],
@@ -1203,22 +1208,19 @@ class GitHubIntelConnector(BaseConnector):
                 combined_lower = combined_text.lower()
                 tech_flags = {
                     "aws": (
-                        category == "oidc_iam"
+                        category in {"cicd_hardening", "compliance_vciso"}
                         or "aws" in combined_lower
-                        or "rds" in combined_lower
                     ),
                     "terraform": (
-                        category == "k8s_tf_hardening"
+                        category == "k8s_gitops_tf"
                         or "terraform" in combined_lower
                     ),
                     "kubernetes": (
-                        "eks" in combined_lower
+                        category == "k8s_gitops_tf"
                         or "kubernetes" in combined_lower
+                        or "helm" in combined_lower
                     ),
-                    "postgresql": (
-                        "postgres" in combined_lower
-                        or "pitr" in combined_lower
-                    ),
+                    "ebpf": "ebpf" in combined_lower or "nftables" in combined_lower,
                 }
                 github_org, domain_hint, company_display, country_code, org_profile, contacts = (
                     await self._build_org_context(
@@ -1308,7 +1310,9 @@ class GitHubIntelConnector(BaseConnector):
             if self._include_advisories:
                 advisory_payloads = await self._fetch_advisories(client, since_utc)
 
-            effective_queries = self._build_effective_queries(advisory_payloads)
+            effective_queries = (
+                list(self._queries) if self._queries is not None else []
+            )
             multi_query = len(effective_queries) > 1
             workflow_cap = max(5, limit // 2) if (limit > 0 and self._enable_lead_intel) else limit
             per_query_cap = (

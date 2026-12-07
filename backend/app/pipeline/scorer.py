@@ -745,7 +745,9 @@ async def score_opportunity(
             str(ev.structured_data.get("proof_of_work_angle") or "")
             for ev in issue_evidences
         }
-        if "VaultSweep DR" in proof_angles:
+        if "AgentSandbox Runtime" in proof_angles:
+            demo_mod = "modules/agent-sandbox-runtime"
+        elif "VaultSweep DR" in proof_angles:
             demo_mod = "modules/vaultsweep-dr"
         elif (
             pain_kws & {"AWS", "OIDC", "IAM", "CREDENTIALS", "AWS_ACCESS_KEY_ID"}

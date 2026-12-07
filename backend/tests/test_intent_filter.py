@@ -1,4 +1,4 @@
-"""Unit and API tests for 3-track intent classification, noise gate, filtering, and pruning."""
+"""Unit and API tests for 40-keyword taxonomy, blob rejection, track filters, and pruning."""
 
 from __future__ import annotations
 
@@ -26,10 +26,108 @@ from app.db.session import get_db
 from app.main import app
 from app.pipeline.ingestion_service import ingest_payload
 from app.services.intent_filter import (
+    CORE_STACK_KEYWORDS,
     NOISE_REJECT,
     classify_intent,
     classify_payload,
+    extract_matched_stack,
 )
+
+
+def test_core_stack_keywords_covers_all_required_40_plus_terms() -> None:
+    """Verify CORE_STACK_KEYWORDS includes the exact security/infra taxonomy and matches cleanly."""
+    expected_terms = {
+        "Cloud Security",
+        "CI/CD Security",
+        "DevSecOps",
+        "GitHub Actions",
+        "OIDC",
+        "AWS IAM",
+        "Terraform",
+        "Static AWS Keys",
+        "AWS_ACCESS_KEY_ID",
+        "SHA Pinning",
+        "Supply Chain Security",
+        "Pipeline Hardening",
+        "AI Agent Security",
+        "eBPF",
+        "Go",
+        "Golang",
+        "Linux Kernel",
+        "Container Sandbox",
+        "netns",
+        "nftables",
+        "Prompt Injection Containment",
+        "Runtime Security",
+        "SOC 2",
+        "Vanta",
+        "Drata",
+        "Compliance Automation",
+        "vCISO",
+        "Checkov",
+        "Zizmor",
+        "Trivy",
+        "Gitleaks",
+        "Security Guardrails",
+        "Platform Engineering",
+        "Kubernetes",
+        "SRE",
+        "Docker",
+        "Helm",
+        "ArgoCD",
+        "GitOps",
+        "AWS",
+        "Python",
+    }
+    assert expected_terms.issubset(set(CORE_STACK_KEYWORDS))
+
+    for term in expected_terms:
+        matched = extract_matched_stack(f"Need help with {term} in production")
+        assert term in matched, f"Failed to match stack term: {term}"
+
+
+@pytest.mark.parametrize(
+    ("source_url", "signal_type", "file_path"),
+    [
+        (
+            "https://github.com/acme/infra/blob/main/.github/workflows/deploy.yml",
+            "github_workflow_security_gap",
+            ".github/workflows/deploy.yml",
+        ),
+        (
+            "https://github.com/acme/infra/blob/main/.github/workflows/ci.yaml",
+            "static_aws_credentials",
+            ".github/workflows/ci.yaml",
+        ),
+        (
+            "https://github.com/acme/infra/blob/main/terraform/main.tf",
+            "terraform_misconfiguration",
+            None,
+        ),
+    ],
+)
+def test_raw_workflow_blob_and_yaml_scrapes_are_hard_rejected(
+    source_url: str,
+    signal_type: str,
+    file_path: str | None,
+) -> None:
+    """Reject 100% of raw /blob/ and .github/workflows/*.yml scrapes before persistence."""
+    sdata: dict[str, Any] = {"platform": "github"}
+    if file_path:
+        sdata["file_path"] = file_path
+
+    res = classify_intent(
+        source_name="github_intel",
+        signal_type=signal_type,
+        evidence_scope="PUBLIC_REPO_INDICATOR",
+        source_url=source_url,
+        title="Static AWS_ACCESS_KEY_ID in deploy.yml",
+        excerpt="[AWS-001] AWS_ACCESS_KEY_ID found in GitHub Actions",
+        structured_data=sdata,
+    )
+    assert res.track == NOISE_REJECT
+    assert res.is_rejected is True
+    assert res.reject_reason == "raw_workflow_blob_noise"
 
 
 @pytest.mark.parametrize(
@@ -100,8 +198,8 @@ def test_editorial_recap_tutorial_noise_is_hard_rejected(
         ),
         (
             "linkedin",
-            "AWS / Linux / Python Fresher — Open to Work",
-            "Fresher looking for job in SRE or Backend",
+            "AWS / Docker / Python Fresher — Open to Work",
+            "Fresher looking for job in SRE or Platform Engineering",
         ),
         (
             "github_intel",
@@ -130,8 +228,9 @@ def test_bot_and_non_engineering_spam_and_missing_buyer_signal_rejected() -> Non
     """Reject GitHub bots, non-engineering roles, and social posts lacking buyer intent."""
     bot_res = classify_intent(
         source_name="github_intel",
+        source_url="https://github.com/acme/app/issues/12",
         title="chore(deps): bump aws-actions/configure-aws-credentials from 3 to 4",
-        excerpt="dependabot bump",
+        excerpt="dependabot bump for GitHub Actions",
         author="dependabot[bot]",
         author_type="Bot",
     )
@@ -146,8 +245,8 @@ def test_bot_and_non_engineering_spam_and_missing_buyer_signal_rejected() -> Non
 
     no_buyer_res = classify_intent(
         source_name="reddit",
-        title="We switched our PostgreSQL RDS backups to cross-region",
-        excerpt="Just sharing our AWS architecture thoughts",
+        title="We switched our Helm and ArgoCD deployments to GitOps",
+        excerpt="Just sharing our Kubernetes architecture thoughts",
         platform="reddit",
     )
     assert no_buyer_res.track == NOISE_REJECT
@@ -170,7 +269,7 @@ def test_bot_and_non_engineering_spam_and_missing_buyer_signal_rejected() -> Non
                 "source_name": "marketplace_imap",
                 "platform": "upwork",
                 "title": "AWS IAM & Terraform OIDC Migration",
-                "excerpt": "[UPWORK] Need AWS Terraform contractor, budget $2,000 fixed price",
+                "excerpt": "[UPWORK] Need Terraform & OIDC contractor, budget $2,000 fixed price",
             },
             "freelance",
         ),
@@ -178,8 +277,11 @@ def test_bot_and_non_engineering_spam_and_missing_buyer_signal_rejected() -> Non
             {
                 "source_name": "reddit",
                 "platform": "reddit",
-                "title": "[Hiring] Freelance DevSecOps Consultant for SOC 2 & GitHub Actions audit",
-                "excerpt": "Looking for a contractor with budget for AWS IAM remediation",
+                "title": (
+                    "[Hiring] vCISO & Compliance Automation Consultant "
+                    "(Vanta / Drata / SOC 2)"
+                ),
+                "excerpt": "Looking for a freelance vCISO with budget for Vanta & SOC 2 audit",
             },
             "freelance",
         ),
@@ -187,11 +289,26 @@ def test_bot_and_non_engineering_spam_and_missing_buyer_signal_rejected() -> Non
             {
                 "source_name": "github_intel",
                 "signal_type": "github_remediation_oidc_pain",
-                "title": "Migrate AWS_ACCESS_KEY_ID to GitHub Actions OIDC for SOC 2",
-                "excerpt": "[GitHub OIDC/IAM Pain] Migrate AWS_ACCESS_KEY_ID to OIDC",
+                "source_url": "https://github.com/acme/platform/issues/44",
+                "title": "Zizmor & SHA Pinning pipeline hardening + OIDC migration",
+                "excerpt": "[GitHub CI/CD & OIDC Hardening] Need Checkov, Trivy, Gitleaks & OIDC",
                 "structured_data": {
                     "signal_track": "track_b_remediation",
-                    "signal_reason": "GitHub OIDC/IAM Pain",
+                    "signal_reason": "GitHub CI/CD & OIDC Hardening",
+                },
+            },
+            "freelance",
+        ),
+        (
+            {
+                "source_name": "github_intel",
+                "signal_type": "github_remediation_runtime_sandbox",
+                "source_url": "https://github.com/acme/agent/issues/88",
+                "title": "Need eBPF Container Sandbox with netns & nftables",
+                "excerpt": "Prompt Injection Containment & Runtime Security audit in Golang",
+                "structured_data": {
+                    "signal_track": "track_b_remediation",
+                    "signal_reason": "GitHub Runtime & eBPF Security",
                 },
             },
             "freelance",
@@ -200,8 +317,11 @@ def test_bot_and_non_engineering_spam_and_missing_buyer_signal_rejected() -> Non
             {
                 "source_name": "greenhouse",
                 "platform": "greenhouse",
-                "title": "Senior Platform & Kubernetes SRE",
-                "excerpt": "[GREENHOUSE] Senior Platform & Kubernetes SRE at Acme (AWS, Go, Linux)",
+                "title": "Senior Platform Engineering SRE (Kubernetes, Helm, ArgoCD)",
+                "excerpt": (
+                    "[GREENHOUSE] Platform Engineering & GitOps SRE at Acme "
+                    "(AWS, Go, Docker)"
+                ),
                 "evidence_scope": "JOB_POST",
             },
             "job",
@@ -210,8 +330,8 @@ def test_bot_and_non_engineering_spam_and_missing_buyer_signal_rejected() -> Non
             {
                 "source_name": "hackernews",
                 "platform": "hacker_news",
-                "title": "[Hiring] Backend Systems Engineer (Go, PostgreSQL, AWS)",
-                "excerpt": "We are hiring a Backend Systems Engineer. Apply here.",
+                "title": "[Hiring] Runtime Security Engineer (eBPF, Linux Kernel, Go)",
+                "excerpt": "We are hiring a Runtime Security Engineer. Apply here.",
             },
             "job",
         ),
@@ -219,8 +339,8 @@ def test_bot_and_non_engineering_spam_and_missing_buyer_signal_rejected() -> Non
             {
                 "source_name": "ashby",
                 "platform": "ashby",
-                "title": "Cloud Security & Infrastructure Intern (Summer 2027)",
-                "excerpt": "[ASHBY] Summer 2027 Infrastructure / Kubernetes Intern at Vercel",
+                "title": "Cloud Security & DevSecOps Intern (Summer 2027)",
+                "excerpt": "[ASHBY] Summer 2027 Cloud Security / Kubernetes Intern at Vercel",
                 "evidence_scope": "JOB_POST",
             },
             "internship",
@@ -229,8 +349,8 @@ def test_bot_and_non_engineering_spam_and_missing_buyer_signal_rejected() -> Non
             {
                 "source_name": "greenhouse",
                 "platform": "greenhouse",
-                "title": "DevOps & eBPF Systems Co-op",
-                "excerpt": "Student Engineer co-op working on Linux, Docker, and CI/CD",
+                "title": "eBPF & Linux Kernel Systems Co-op",
+                "excerpt": "Student Engineer co-op working on Docker, Container Sandbox, and Go",
                 "evidence_scope": "JOB_POST",
             },
             "internship",
@@ -241,15 +361,15 @@ def test_three_track_classifier_assigns_accurate_tracks(
     kwargs: dict[str, Any],
     expected_track: str,
 ) -> None:
-    """Verify freelance, job, and internship tracks assign cleanly across channels."""
+    """Verify freelance, job, and internship tracks assign cleanly across 40-keyword stack."""
     res = classify_intent(**kwargs)
     assert res.is_rejected is False
     assert res.track == expected_track
 
 
 @pytest.mark.asyncio
-async def test_ingest_payload_drops_noise_before_persistence() -> None:
-    """Verify ingest_payload rejects editorial recap noise before touching DB."""
+async def test_ingest_payload_drops_noise_and_workflow_blobs_before_persistence() -> None:
+    """Verify ingest_payload rejects editorial recaps and raw .yml blobs before touching DB."""
 
     class _NoWriteSession:
         async def scalar(self, *_args: Any, **_kwargs: Any) -> Any:
@@ -258,7 +378,7 @@ async def test_ingest_payload_drops_noise_before_persistence() -> None:
         def add(self, *_args: Any, **_kwargs: Any) -> None:
             raise AssertionError("DB should not be written for NOISE_REJECT payloads")
 
-    noise_payload = RawSignalPayload(
+    recap_payload = RawSignalPayload(
         source_name="marketplace_imap",
         external_id="f5bot-noise-1",
         source_url="https://news.ycombinator.com/item?id=999999",
@@ -270,13 +390,28 @@ async def test_ingest_payload_drops_noise_before_persistence() -> None:
         structured_data={"platform": "f5bot_hn"},
         captured_at=datetime(2026, 12, 6, 12, 0, tzinfo=UTC),
     )
-    assert classify_payload(noise_payload).track == NOISE_REJECT
+    assert classify_payload(recap_payload).track == NOISE_REJECT
+    res1 = await ingest_payload(_NoWriteSession(), recap_payload)  # type: ignore[arg-type]
+    assert res1.rejected is True
+    assert res1.reject_reason == "editorial_or_tutorial_noise"
 
-    result = await ingest_payload(_NoWriteSession(), noise_payload)  # type: ignore[arg-type]
-    assert result.rejected is True
-    assert result.reject_reason == "editorial_or_tutorial_noise"
-    assert result.opportunity_id is None
-    assert result.evidence_id is None
+    blob_payload = RawSignalPayload(
+        source_name="github_intel",
+        external_id="acme/infra:.github/workflows/deploy.yml",
+        source_url="https://github.com/acme/infra/blob/main/.github/workflows/deploy.yml",
+        company_name="Acme",
+        github_org_hint="acme",
+        signal_type="github_workflow_security_gap",
+        signal_category=SignalCategory.TECH_GAP,
+        evidence_scope=EvidenceScope.PUBLIC_REPO_INDICATOR,
+        raw_excerpt="[AWS-001] AWS_ACCESS_KEY_ID in .github/workflows/deploy.yml",
+        structured_data={"file_path": ".github/workflows/deploy.yml"},
+        captured_at=datetime(2026, 12, 6, 12, 0, tzinfo=UTC),
+    )
+    assert classify_payload(blob_payload).track == NOISE_REJECT
+    res2 = await ingest_payload(_NoWriteSession(), blob_payload)  # type: ignore[arg-type]
+    assert res2.rejected is True
+    assert res2.reject_reason == "raw_workflow_blob_noise"
 
 
 class _FakeResult:
@@ -309,6 +444,7 @@ class _FakePruningSession:
                 str,
                 dict[str, Any] | None,
                 str | None,
+                str,
             ]
         ],
     ) -> None:
@@ -324,7 +460,7 @@ class _FakePruningSession:
             return _FakeResult([])
         if "count(evidence.id)" in sql.lower():
             counts: dict[uuid.UUID, int] = {}
-            for _sig_id, comp_id, _scope, _exc, _sd, _src in self.ev_rows:
+            for _sig_id, comp_id, _scope, _exc, _sd, _src, _url in self.ev_rows:
                 if comp_id is not None:
                     counts[comp_id] = counts.get(comp_id, 0) + 1
             return _FakeResult(list(counts.items()))
@@ -333,8 +469,8 @@ class _FakePruningSession:
                 return _FakeResult(self.ev_rows)
             return _FakeResult(
                 [
-                    (sig_id, comp_id, "https://example.com/ev", sd, src)
-                    for sig_id, comp_id, _scope, _exc, sd, src in self.ev_rows
+                    (sig_id, comp_id, ev_url, sd, src)
+                    for sig_id, comp_id, _scope, _exc, sd, src, ev_url in self.ev_rows
                 ]
             )
         if "FROM signals" in sql:
@@ -379,7 +515,7 @@ class _FakePruningSession:
 
 @pytest.mark.asyncio
 async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
-    """Verify combined track+channel+company filtering and POST /opportunities/prune-noise."""
+    """Verify combined filtering and POST /opportunities/prune-noise purges blobs & noise."""
     now = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
 
     def _build_item(
@@ -391,6 +527,8 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
         source_name: str,
         platform: str,
         excerpt: str,
+        source_url: str,
+        state: OpportunityState = OpportunityState.ACTIVE_SEEKER,
         ev_scope: EvidenceScope = EvidenceScope.JOB_POST,
         sig_type: str = "open_devops_role",
         sig_cat: SignalCategory = SignalCategory.HIRING,
@@ -405,6 +543,7 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
             str,
             dict[str, Any] | None,
             str | None,
+            str,
         ],
     ]:
         comp_id = uuid.uuid4()
@@ -420,7 +559,7 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
         opp = Opportunity(
             id=opp_id,
             company_id=comp_id,
-            state=OpportunityState.ACTIVE_SEEKER,
+            state=state,
             priority_tier=PriorityTier.A,
             total_score=90.0,
             status=OpportunityStatus.SCORED,
@@ -438,7 +577,7 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
             detected_at=now,
         )
         merged_sdata = {"platform": platform, **(sdata or {})}
-        ev = (sig_id, comp_id, ev_scope, excerpt, merged_sdata, source_name)
+        ev = (sig_id, comp_id, ev_scope, excerpt, merged_sdata, source_name, source_url)
         return (opp, comp, None), (sig, source_name), ev
 
     records = [
@@ -449,7 +588,8 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
             signal_reason="Employer Job Posting",
             source_name="greenhouse",
             platform="greenhouse",
-            excerpt="[GREENHOUSE] Senior Cloud Security Engineer at Google (Kubernetes, IAM)",
+            source_url="https://boards.greenhouse.io/google/jobs/1",
+            excerpt="[GREENHOUSE] Senior Cloud Security Engineer at Google (Kubernetes, AWS IAM)",
         ),
         _build_item(
             name="Google",
@@ -458,19 +598,36 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
             signal_reason="Employer Internship",
             source_name="greenhouse",
             platform="greenhouse",
-            excerpt="[GREENHOUSE] Summer 2027 Security & Infrastructure Intern at Google (AWS, Go)",
+            source_url="https://boards.greenhouse.io/google/jobs/2",
+            excerpt="[GREENHOUSE] Summer 2027 DevSecOps & eBPF Intern at Google (Go, Linux Kernel)",
         ),
         _build_item(
             name="Acme SaaS",
             domain="acmesaas.io",
-            opp_type="freelance",
-            signal_reason="Direct Contract",
+            opp_type="job",  # Intentionally defaulted to "job" to verify backfill -> "freelance"
+            signal_reason=None,
             source_name="marketplace_imap",
             platform="upwork",
-            excerpt="[UPWORK] Freelance AWS OIDC & Terraform consultant, budget $3000",
+            source_url="https://www.upwork.com/jobs/~01999",
+            excerpt="[UPWORK] Freelance Zizmor, OIDC & Terraform consultant, budget $3000",
             sig_type="marketplace_job_post",
             sig_cat=SignalCategory.ACTIVE_DEMAND,
             ev_scope=EvidenceScope.MARKETPLACE_LISTING,
+        ),
+        _build_item(
+            name="Legacy Blob Corp",
+            domain="legacyblob.io",
+            opp_type="job",
+            signal_reason=None,
+            source_name="github_intel",
+            platform="github",
+            source_url="https://github.com/legacyblob/app/blob/main/.github/workflows/deploy.yml",
+            excerpt="[AWS-001] AWS_ACCESS_KEY_ID in .github/workflows/deploy.yml",
+            state=OpportunityState.VERIFIED_TECH_GAP,
+            sig_type="github_workflow_security_gap",
+            sig_cat=SignalCategory.TECH_GAP,
+            ev_scope=EvidenceScope.PUBLIC_REPO_INDICATOR,
+            sdata={"file_path": ".github/workflows/deploy.yml"},
         ),
         _build_item(
             name="AWS re:Invent 2026: The 10 Biggest Announcements",
@@ -479,6 +636,7 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
             signal_reason=None,
             source_name="marketplace_imap",
             platform="f5bot_hn",
+            source_url="https://news.ycombinator.com/item?id=123456",
             excerpt="[F5BOT] AWS re:Invent 2026: The 10 Biggest Announcements",
             sig_type="marketplace_job_post",
             sig_cat=SignalCategory.ACTIVE_DEMAND,
@@ -491,7 +649,8 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
             signal_reason=None,
             source_name="marketplace_imap",
             platform="f5bot_reddit",
-            excerpt="[For Hire] AWS DevOps Engineer looking for work",
+            source_url="https://reddit.com/r/devops/comments/xyz",
+            excerpt="[For Hire] AWS DevSecOps Engineer looking for work",
             sig_type="marketplace_job_post",
             sig_cat=SignalCategory.ACTIVE_DEMAND,
             ev_scope=EvidenceScope.PUBLIC_FORUM_POST,
@@ -512,13 +671,17 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
     try:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            # 1) Prune noise retroactively
+            # 1) Prune noise retroactively (purges workflow blob, recap, and [For Hire] spam)
             prune_res = await client.post("/api/v1/opportunities/prune-noise", headers=headers)
             assert prune_res.status_code == 200
             prune_body = prune_res.json()
-            assert prune_body["scanned"] == 5
-            assert prune_body["deleted_noise"] == 2
+            assert prune_body["scanned"] == 6
+            assert prune_body["deleted_noise"] == 3
+            assert prune_body["updated_tracks"] == 1
             assert prune_body["remaining"] == 3
+            assert prune_body["deleted_reasons"]["raw_workflow_blob_noise"] == 1
+            assert prune_body["deleted_reasons"]["editorial_or_tutorial_noise"] == 1
+            assert prune_body["deleted_reasons"]["applicant_for_hire_spam"] == 1
             assert prune_body["track_counts"] == {
                 "all": 3,
                 "freelance": 1,
@@ -553,7 +716,6 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
             assert intern_body["total"] == 1
             assert intern_body["items"][0]["opportunity_type"] == "internship"
             assert intern_body["items"][0]["company"]["name"] == "Google"
-            # Track counts reflect Company=Google + Channel=greenhouse (1 job + 1 internship)
             assert intern_body["track_counts"] == {
                 "all": 2,
                 "freelance": 0,

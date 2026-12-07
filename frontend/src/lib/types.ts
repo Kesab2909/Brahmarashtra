@@ -164,6 +164,15 @@ export interface OpportunityListResponse {
   available_dates: string[];
 }
 
+export interface PruneNoiseResponse {
+  scanned: number;
+  deleted_noise: number;
+  updated_tracks: number;
+  remaining: number;
+  track_counts: TrackCounts;
+  deleted_reasons: Record<string, number>;
+}
+
 export interface OpportunityDetail extends OpportunityListItem {
   people: PersonItem[];
   contacts: ContactItem[];

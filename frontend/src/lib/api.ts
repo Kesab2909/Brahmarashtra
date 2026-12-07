@@ -15,6 +15,7 @@ import type {
   PipelineOverview,
   PriorityTier,
   ProposalItem,
+  PruneNoiseResponse,
   SendFollowUpResponse,
   SendOutreachResponse,
   SuppressCompanyResponse,
@@ -220,6 +221,12 @@ export async function suppressCompany(
   companyId: string,
 ): Promise<SuppressCompanyResponse> {
   return apiFetch<SuppressCompanyResponse>(`/companies/${companyId}/suppress`, {
+    method: "POST",
+  });
+}
+
+export async function pruneOpportunityNoise(): Promise<PruneNoiseResponse> {
+  return apiFetch<PruneNoiseResponse>("/opportunities/prune-noise", {
     method: "POST",
   });
 }

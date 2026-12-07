@@ -792,8 +792,12 @@ async def prune_noise_opportunities(
     company_ids = list({comp.id for _, comp, _ in rows})
 
     sig_by_opp: dict[uuid.UUID, list[tuple[str, str, str | None, uuid.UUID]]] = {}
-    ev_by_signal: dict[uuid.UUID, list[tuple[str, str, dict[str, Any] | None, str | None]]] = {}
-    ev_by_company: dict[uuid.UUID, list[tuple[str, str, dict[str, Any] | None, str | None]]] = {}
+    ev_by_signal: dict[
+        uuid.UUID, list[tuple[str, str, dict[str, Any] | None, str | None, str | None]]
+    ] = {}
+    ev_by_company: dict[
+        uuid.UUID, list[tuple[str, str, dict[str, Any] | None, str | None, str | None]]
+    ] = {}
 
     if opp_ids:
         sig_rows = (
@@ -818,14 +822,15 @@ async def prune_noise_opportunities(
                     Evidence.raw_excerpt,
                     Evidence.structured_data,
                     Source.name,
+                    Evidence.source_url,
                 )
                 .outerjoin(Source, Evidence.source_id == Source.id)
                 .where(Evidence.company_id.in_(company_ids))
             )
         ).all()
-        for sig_id, comp_id, ev_scope, raw_excerpt, sdata, ev_src_name in ev_rows:
+        for sig_id, comp_id, ev_scope, raw_excerpt, sdata, ev_src_name, ev_url in ev_rows:
             scope_val = ev_scope.value if hasattr(ev_scope, "value") else str(ev_scope)
-            item = (scope_val, raw_excerpt or "", sdata, ev_src_name)
+            item = (scope_val, raw_excerpt or "", sdata, ev_src_name, ev_url)
             if sig_id is not None:
                 ev_by_signal.setdefault(sig_id, []).append(item)
             if comp_id is not None:
@@ -839,15 +844,17 @@ async def prune_noise_opportunities(
 
     for opp, company, channel_code in rows:
         opp_sigs = sig_by_opp.get(opp.id, [])
-        opp_evs: list[tuple[str, str, dict[str, Any] | None, str | None]] = []
+        opp_evs: list[tuple[str, str, dict[str, Any] | None, str | None, str | None]] = []
         for _st, _sc, _sn, sig_id in opp_sigs:
             opp_evs.extend(ev_by_signal.get(sig_id, []))
         if not opp_evs:
             opp_evs = ev_by_company.get(company.id, [])
 
         ch_slug = classifications.get(opp.id, ("direct", "Direct", opp.created_at))[0]
+        opp_state_val = opp.state.value if hasattr(opp.state, "value") else str(opp.state)
         intent = classify_existing_opportunity(
             company_name=company.name,
+            opportunity_state=opp_state_val,
             signals=[(st, sc, sn) for st, sc, sn, _ in opp_sigs],
             evidences=opp_evs,
             channel_slug=ch_slug,

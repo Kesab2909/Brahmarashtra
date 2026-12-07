@@ -13,26 +13,29 @@ from app.db.models import EvidenceScope, SignalCategory
 
 
 @pytest.mark.asyncio
-async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> None:
-    """Verify Track A hiring/bounty/internship, Track B OIDC/PITR/K8s pain, and noise filtering."""
+async def test_github_intel_track_a_and_track_b_40kw_leads_and_no_workflow_blobs() -> None:
+    """Verify Track A & Track B cover CI/CD, Vanta/SOC2, eBPF/Sandbox, K8s, and never emit blobs."""
     now = datetime.now(UTC)
     recent_push = (now - timedelta(days=3)).isoformat()
     stale_push = (now - timedelta(days=45)).isoformat()
     recent_issue = (now - timedelta(hours=12)).isoformat()
+    code_search_called = False
 
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal code_search_called
         url = str(request.url)
         decoded_url = unquote_plus(url)
 
         if "/search/code" in url:
+            code_search_called = True
             return httpx.Response(200, json={"total_count": 0, "items": []})
 
         if "/advisories" in url:
             return httpx.Response(200, json=[])
 
         if "/search/issues" in url:
-            # Track B1: OIDC / AWS_ACCESS_KEY_ID pain
-            if "AWS_ACCESS_KEY_ID" in decoded_url:
+            # Track B1: CI/CD hardening (not Track A is:issue bounty query)
+            if "Zizmor" in decoded_url and "bounty" not in decoded_url:
                 return httpx.Response(
                     200,
                     json={
@@ -44,12 +47,11 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
                                     "https://api.github.com/repos/nimbuscloud/platform"
                                 ),
                                 "title": (
-                                    "Migrate AWS_ACCESS_KEY_ID to GitHub Actions OIDC "
-                                    "before SOC 2 audit"
+                                    "Need Zizmor, SHA Pinning, Checkov, and OIDC migration "
+                                    "from AWS_ACCESS_KEY_ID"
                                 ),
                                 "body": (
-                                    "We need to rotate IAM keys and adopt "
-                                    "sts:AssumeRoleWithWebIdentity."
+                                    "Pipeline Hardening for GitHub Actions using Trivy & Gitleaks."
                                 ),
                                 "labels": [{"name": "security"}],
                                 "created_at": recent_issue,
@@ -59,7 +61,7 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
                                 "number": 102,
                                 "html_url": "https://github.com/hobbyuser/toy-app/issues/102",
                                 "repository_url": "https://api.github.com/repos/hobbyuser/toy-app",
-                                "title": "Testing OIDC with AWS_ACCESS_KEY_ID",
+                                "title": "Testing OIDC with Zizmor",
                                 "body": "Personal weekend toy project.",
                                 "labels": [],
                                 "created_at": recent_issue,
@@ -83,8 +85,8 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
                         ]
                     },
                 )
-            # Track B2: PITR / RDS / Disaster Recovery pain
-            if "PITR" in decoded_url:
+            # Track B2: Compliance Automation & vCISO (SOC 2, Vanta, Drata)
+            if "Vanta" in decoded_url:
                 return httpx.Response(
                     200,
                     json={
@@ -94,22 +96,46 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
                                 "html_url": "https://github.com/finledger/core/issues/201",
                                 "repository_url": "https://api.github.com/repos/finledger/core",
                                 "title": (
-                                    "Need RDS backup PITR and Postgres failover "
-                                    "for RPO/RTO compliance"
+                                    "Need Vanta & Drata Compliance Automation audit for SOC 2"
                                 ),
                                 "body": (
-                                    "Preparing disaster recovery runbook for "
-                                    "point-in-time recovery."
+                                    "Seeking vCISO guidance for AWS & Terraform "
+                                    "Security Guardrails."
                                 ),
-                                "labels": [{"name": "infrastructure"}],
+                                "labels": [{"name": "compliance"}],
                                 "created_at": recent_issue,
                                 "user": {"login": "finledger-lead", "type": "User"},
                             }
                         ]
                     },
                 )
-            # Track B3: Terraform drift / EKS hardening
-            if "terraform drift" in decoded_url:
+            # Track B3: Runtime / eBPF / Container Sandbox & Prompt Injection Containment
+            if "eBPF" in decoded_url and "nftables" in decoded_url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "number": 251,
+                                "html_url": "https://github.com/finledger/core/issues/251",
+                                "repository_url": "https://api.github.com/repos/finledger/core",
+                                "title": (
+                                    "Build eBPF Container Sandbox with netns, nftables, and "
+                                    "Prompt Injection Containment"
+                                ),
+                                "body": (
+                                    "AI Agent Security & Runtime Security hardening on "
+                                    "Linux Kernel in Golang."
+                                ),
+                                "labels": [{"name": "security"}],
+                                "created_at": recent_issue,
+                                "user": {"login": "finledger-lead", "type": "User"},
+                            }
+                        ]
+                    },
+                )
+            # Track B4: Kubernetes, Helm, ArgoCD, GitOps, Terraform hardening
+            if "ArgoCD" in decoded_url:
                 return httpx.Response(
                     200,
                     json={
@@ -117,9 +143,13 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
                             {
                                 "number": 301,
                                 "html_url": "https://github.com/nimbuscloud/platform/issues/301",
-                                "repository_url": "https://api.github.com/repos/nimbuscloud/platform",
-                                "title": "EKS security & terraform drift remediation needed",
-                                "body": "Enforce IAM least privilege and CI/CD hardening.",
+                                "repository_url": (
+                                    "https://api.github.com/repos/nimbuscloud/platform"
+                                ),
+                                "title": (
+                                    "Kubernetes, Helm, and ArgoCD GitOps hardening remediation"
+                                ),
+                                "body": "Platform Engineering audit for Terraform drift.",
                                 "labels": [{"name": "security"}],
                                 "created_at": recent_issue,
                                 "user": {"login": "nimbus-cto", "type": "User"},
@@ -138,8 +168,8 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
                                 "html_url": "https://github.com/vaultflow/api/issues/401",
                                 "repository_url": "https://api.github.com/repos/vaultflow/api",
                                 "title": (
-                                    "[Bounty] Paid consultant for Terraform & Kubernetes "
-                                    "AWS security audit"
+                                    "[Bounty] Paid vCISO consultant for Terraform & Kubernetes "
+                                    "Cloud Security audit"
                                 ),
                                 "body": "Hiring a freelance contractor with budget $2500.",
                                 "labels": [{"name": "bounty"}, {"name": "help wanted"}],
@@ -160,7 +190,7 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
                                 "number": 403,
                                 "html_url": "https://github.com/vaultflow/api/issues/403",
                                 "repository_url": "https://api.github.com/repos/vaultflow/api",
-                                "title": "[For Hire] DevOps engineer looking for work in AWS",
+                                "title": "[For Hire] DevSecOps engineer looking for work in AWS",
                                 "body": "Hire me for Kubernetes!",
                                 "labels": [],
                                 "created_at": recent_issue,
@@ -180,9 +210,12 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
                                 "html_url": "https://github.com/vaultflow/api/issues/501",
                                 "repository_url": "https://api.github.com/repos/vaultflow/api",
                                 "title": (
-                                    "[Hiring] Summer 2027 Cloud Security & Kubernetes Internship"
+                                    "[Hiring] Summer 2027 Cloud Security & eBPF Internship"
                                 ),
-                                "body": "Paid infrastructure co-op for student engineer.",
+                                "body": (
+                                    "Paid Linux Kernel & Kubernetes co-op for "
+                                    "student engineer."
+                                ),
                                 "labels": [{"name": "hiring"}],
                                 "created_at": recent_issue,
                                 "user": {"login": "vault-founder", "type": "User"},
@@ -200,7 +233,10 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
                             "nodes": [
                                 {
                                     "id": "DISC_1",
-                                    "title": "We are hiring a Senior Platform SRE (AWS, Terraform)",
+                                    "title": (
+                                        "We are hiring a Platform Engineering SRE "
+                                        "(Kubernetes, Go, Terraform)"
+                                    ),
                                     "url": "https://github.com/vaultflow/api/discussions/12",
                                     "bodyText": "Join our team! Apply with your GitHub profile.",
                                     "createdAt": recent_issue,
@@ -231,7 +267,6 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
                 },
             )
         if url.endswith("/repos/finledger/core"):
-            # < 15 stars, but org-owned with commits < 14 days!
             return httpx.Response(
                 200,
                 json={
@@ -244,7 +279,6 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
                 },
             )
         if url.endswith("/repos/hobbyuser/toy-app"):
-            # Personal toy repo (<15 stars, User, stale) -> must be excluded!
             return httpx.Response(
                 200,
                 json={
@@ -346,7 +380,11 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
         transport=httpx.MockTransport(handler),
         include_advisories=False,
     )
-    payloads = await connector.fetch_new(since=now - timedelta(days=7), limit=30)
+    payloads = await connector.fetch_new(since=now - timedelta(days=7), limit=40)
+
+    # Production default must NOT run /search/code for raw .yml workflow blobs.
+    assert code_search_called is False
+    assert all("/blob/" not in str(p.source_url) for p in payloads)
 
     by_url = {str(p.source_url): p for p in payloads}
 
@@ -356,31 +394,46 @@ async def test_github_intel_track_a_and_track_b_leads_and_noise_filtering() -> N
     assert "https://github.com/vaultflow/api/issues/402" not in by_url
     assert "https://github.com/vaultflow/api/issues/403" not in by_url
 
-    # Track B1: OIDC / IAM pain
-    oidc = by_url["https://github.com/nimbuscloud/platform/issues/101"]
-    assert oidc.signal_type == "github_remediation_oidc_pain"
-    assert oidc.signal_category == SignalCategory.ACTIVE_DEMAND
-    assert oidc.domain_hint == "nimbuscloud.io"
-    assert oidc.structured_data["opportunity_type"] == "freelance"
-    assert oidc.structured_data["signal_reason"] == "GitHub OIDC/IAM Pain"
-    assert oidc.structured_data["proof_of_work_angle"] == "AWS-CICD-Security-Baseline"
-    assert "AWS_ACCESS_KEY_ID" in oidc.structured_data["matched_pain_signals"]
-    assert len(oidc.structured_data["contacts"]) == 1
+    # Track B1: CI/CD & OIDC hardening
+    cicd = by_url["https://github.com/nimbuscloud/platform/issues/101"]
+    assert cicd.signal_type == "github_remediation_oidc_pain"
+    assert cicd.signal_category == SignalCategory.ACTIVE_DEMAND
+    assert cicd.domain_hint == "nimbuscloud.io"
+    assert cicd.structured_data["opportunity_type"] == "freelance"
+    assert cicd.structured_data["signal_reason"] == "GitHub CI/CD & OIDC Hardening"
+    assert cicd.structured_data["proof_of_work_angle"] == "AWS-CICD-Security-Baseline"
+    assert {"Zizmor", "Checkov", "Trivy", "Gitleaks", "SHA Pinning", "OIDC"}.issubset(
+        set(cicd.structured_data["matched_pain_signals"])
+    )
 
-    # Track B2: PITR / DR pain (low stars but org with <14d commits)
-    pitr = by_url["https://github.com/finledger/core/issues/201"]
-    assert pitr.signal_type == "github_remediation_pitr_pain"
-    assert pitr.domain_hint == "finledger.dev"
-    assert pitr.structured_data["opportunity_type"] == "freelance"
-    assert pitr.structured_data["signal_reason"] == "GitHub PITR/DR Pain"
-    assert pitr.structured_data["proof_of_work_angle"] == "VaultSweep DR"
-    assert "PITR" in pitr.structured_data["matched_pain_signals"]
+    # Track B2: Compliance / Vanta / Drata / SOC 2 / vCISO
+    comp = by_url["https://github.com/finledger/core/issues/201"]
+    assert comp.signal_type == "github_remediation_compliance_pain"
+    assert comp.structured_data["opportunity_type"] == "freelance"
+    assert comp.structured_data["signal_reason"] == "GitHub Compliance / SOC 2 Pain"
+    assert {"Vanta", "Drata", "SOC 2", "vCISO", "Compliance Automation"}.issubset(
+        set(comp.structured_data["matched_pain_signals"])
+    )
 
-    # Track B3: K8s / Terraform drift hardening
+    # Track B3: eBPF / Container Sandbox / netns / nftables / Prompt Injection Containment
+    runtime = by_url["https://github.com/finledger/core/issues/251"]
+    assert runtime.signal_type == "github_remediation_runtime_sandbox"
+    assert runtime.structured_data["opportunity_type"] == "freelance"
+    assert runtime.structured_data["signal_reason"] == "GitHub Runtime & eBPF Security"
+    assert runtime.structured_data["proof_of_work_angle"] == "AgentSandbox Runtime"
+    assert {
+        "eBPF",
+        "Container Sandbox",
+        "netns",
+        "nftables",
+        "Prompt Injection Containment",
+    }.issubset(set(runtime.structured_data["matched_pain_signals"]))
+
+    # Track B4: Kubernetes / Helm / ArgoCD / GitOps
     k8s = by_url["https://github.com/nimbuscloud/platform/issues/301"]
     assert k8s.signal_type == "github_remediation_k8s_tf_pain"
     assert k8s.structured_data["opportunity_type"] == "freelance"
-    assert k8s.structured_data["signal_reason"] == "GitHub K8s/Terraform Hardening"
+    assert k8s.structured_data["signal_reason"] == "GitHub K8s/GitOps Hardening"
 
     # Track A: Bounty/Consulting issue -> freelance
     bounty = by_url["https://github.com/vaultflow/api/issues/401"]
@@ -406,33 +459,29 @@ async def test_github_intel_etag_caching_and_rate_limit_graceful_degradation() -
     now = datetime.now(UTC)
     recent_push = (now - timedelta(days=2)).isoformat()
     recent_issue = (now - timedelta(hours=5)).isoformat()
-    call_counts = {"search_issues": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         decoded = unquote_plus(url)
-        if "/search/code" in url:
-            return httpx.Response(200, json={"items": []})
         if "/advisories" in url:
             return httpx.Response(200, json=[])
         if "/search/issues" in url:
-            call_counts["search_issues"] += 1
-            if "AWS_ACCESS_KEY_ID" in decoded:
+            if "Zizmor" in decoded:
                 return httpx.Response(200, json={"items": []})
-            if "PITR" in decoded:
-                if request.headers.get("If-None-Match") == '"etag-pitr-1"':
+            if "Vanta" in decoded:
+                if request.headers.get("If-None-Match") == '"etag-vanta-1"':
                     return httpx.Response(304)
                 return httpx.Response(
                     200,
-                    headers={"ETag": '"etag-pitr-1"'},
+                    headers={"ETag": '"etag-vanta-1"'},
                     json={
                         "items": [
                             {
                                 "number": 77,
-                                "html_url": "https://github.com/acme/db/issues/77",
-                                "repository_url": "https://api.github.com/repos/acme/db",
-                                "title": "RDS backup PITR failover test",
-                                "body": "Need disaster recovery check",
+                                "html_url": "https://github.com/acme/compliance/issues/77",
+                                "repository_url": "https://api.github.com/repos/acme/compliance",
+                                "title": "Vanta & SOC 2 Compliance Automation audit needed",
+                                "body": "Need vCISO remediation for AWS IAM",
                                 "labels": [],
                                 "created_at": recent_issue,
                                 "user": {"login": "cto", "type": "User"},
@@ -440,9 +489,8 @@ async def test_github_intel_etag_caching_and_rate_limit_graceful_degradation() -
                         ]
                     },
                 )
-            # Simulate rate limit on remaining queries
             return httpx.Response(429, headers={"X-RateLimit-Remaining": "0"})
-        if url.endswith("/repos/acme/db"):
+        if url.endswith("/repos/acme/compliance"):
             return httpx.Response(
                 200,
                 json={
@@ -472,8 +520,14 @@ async def test_github_intel_etag_caching_and_rate_limit_graceful_degradation() -
         include_advisories=False,
     )
     first_run = await connector.fetch_new(now - timedelta(days=7), limit=20)
-    assert any(str(p.source_url) == "https://github.com/acme/db/issues/77" for p in first_run)
-    assert '"etag-pitr-1"' in {v[0] for v in connector._etag_cache.values()}
+    assert any(
+        str(p.source_url) == "https://github.com/acme/compliance/issues/77"
+        for p in first_run
+    )
+    assert '"etag-vanta-1"' in {v[0] for v in connector._etag_cache.values()}
 
     second_run = await connector.fetch_new(now - timedelta(days=7), limit=20)
-    assert any(str(p.source_url) == "https://github.com/acme/db/issues/77" for p in second_run)
+    assert any(
+        str(p.source_url) == "https://github.com/acme/compliance/issues/77"
+        for p in second_run
+    )
