@@ -1,6 +1,7 @@
 """Deterministic raw payload ingestion, deduplication, and provenance persistence."""
 
 import hashlib
+import logging
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -35,6 +36,9 @@ from app.db.models import (
 )
 from app.pipeline.entity_resolver import resolve_company
 from app.pipeline.scorer import score_opportunity
+from app.services.intent_filter import classify_payload
+
+logger = logging.getLogger(__name__)
 
 _CHANNEL_TYPE_TO_CODE: dict[ChannelType, str] = {
     ChannelType.MARKETPLACE: "MARKETPLACE",
@@ -69,12 +73,15 @@ class IngestionResult:
 
     duplicate: bool
     content_hash: str
-    evidence_id: uuid.UUID
+    evidence_id: uuid.UUID | None
     company_id: uuid.UUID | None
     opportunity_id: uuid.UUID | None
     signal_id: uuid.UUID | None
     is_new_company: bool
     is_new_opportunity: bool
+    rejected: bool = False
+    reject_reason: str | None = None
+    opportunity_type: str | None = None
 
 
 def compute_content_hash(source_url: str, raw_excerpt: str) -> str:
@@ -338,8 +345,32 @@ async def ingest_payload(
     db: AsyncSession,
     payload: RawSignalPayload,
 ) -> IngestionResult:
-    """Ingest a RawSignalPayload with SHA-256 dedup, entity resolution, and provenance."""
+    """Ingest a RawSignalPayload after strict noise-gate, SHA-256 dedup, and provenance."""
     content_hash = compute_content_hash(str(payload.source_url), payload.raw_excerpt)
+
+    classification = classify_payload(payload)
+    if classification.is_rejected:
+        logger.info(
+            "noise_gate_rejected",
+            extra={
+                "source_name": payload.source_name,
+                "external_id": payload.external_id,
+                "reject_reason": classification.reject_reason,
+            },
+        )
+        return IngestionResult(
+            duplicate=False,
+            content_hash=content_hash,
+            evidence_id=None,
+            company_id=None,
+            opportunity_id=None,
+            signal_id=None,
+            is_new_company=False,
+            is_new_opportunity=False,
+            rejected=True,
+            reject_reason=classification.reject_reason,
+            opportunity_type=None,
+        )
 
     existing_evidence = await db.scalar(
         select(Evidence).where(Evidence.content_hash == content_hash)
@@ -416,16 +447,25 @@ async def ingest_payload(
                 channel_id=channel_id,
                 state=target_state,
                 status=OpportunityStatus.NEW,
+                opportunity_type=classification.track,
+                signal_reason=classification.signal_reason,
                 dedup_key=f"company:{company.id}",
             )
             db.add(opportunity)
             await db.flush()
             is_new_opportunity = True
-        elif (
-            payload.signal_category == SignalCategory.ACTIVE_SEEKER
-            and opportunity.state in _PRE_ACTIVE_SEEKER_STATES
-        ):
-            opportunity.state = OpportunityState.ACTIVE_SEEKER
+        else:
+            if (
+                payload.signal_category == SignalCategory.ACTIVE_SEEKER
+                and opportunity.state in _PRE_ACTIVE_SEEKER_STATES
+            ):
+                opportunity.state = OpportunityState.ACTIVE_SEEKER
+            if classification.track == "freelance" or opportunity.opportunity_type == "job":
+                opportunity.opportunity_type = classification.track
+            if classification.signal_reason and (
+                not opportunity.signal_reason or classification.track == "freelance"
+            ):
+                opportunity.signal_reason = classification.signal_reason
 
         signal = Signal(
             opportunity_id=opportunity.id,
@@ -511,7 +551,7 @@ async def ingest_payload(
             has_findings
             or bool(payload.structured_data.get("ghsa_correlation"))
             or payload.source_name
-            in {"partner_dir", "github_issues", "launch_radar", "marketplace_imap"}
+            in {"partner_dir", "github_intel", "github_issues", "launch_radar", "marketplace_imap"}
             or (not is_new_opportunity and opportunity.total_score is not None)
         ):
             await score_opportunity(db, opportunity.id)
@@ -528,4 +568,7 @@ async def ingest_payload(
         signal_id=signal.id,
         is_new_company=is_new_company,
         is_new_opportunity=is_new_opportunity,
+        rejected=False,
+        reject_reason=None,
+        opportunity_type=opportunity.opportunity_type,
     )

@@ -44,6 +44,10 @@ from app.services.followup_engine import (
     CANCELLATION_STATUSES,
     cancel_pending_follow_ups,
 )
+from app.services.intent_filter import (
+    VALID_OPPORTUNITY_TRACKS,
+    classify_existing_opportunity,
+)
 
 router = APIRouter(
     tags=["opportunities"],
@@ -174,6 +178,8 @@ class OpportunityListItemOut(BaseModel):
     score_explanation: str | None
     recommended_demo_module: str | None
     status: OpportunityStatus
+    opportunity_type: str = "job"
+    signal_reason: str | None = None
     signals: list[SignalOut]
     evidence_count: int
     pending_outreach_count: int
@@ -190,6 +196,7 @@ class OpportunityListResponse(BaseModel):
     offset: int
     channel_counts: dict[str, int]
     channel_labels: dict[str, str]
+    track_counts: dict[str, int]
     available_dates: list[str]
 
 
@@ -206,7 +213,19 @@ class OpportunityChannelsResponse(BaseModel):
 
     channels: list[ChannelCountOut]
     channel_counts: dict[str, int]
+    track_counts: dict[str, int]
     total: int
+
+
+class PruneNoiseResponse(BaseModel):
+    """Summary returned after retroactively pruning noise and backfilling tracks."""
+
+    scanned: int
+    deleted_noise: int
+    updated_tracks: int
+    remaining: int
+    track_counts: dict[str, int]
+    deleted_reasons: dict[str, int]
 
 
 class OpportunityDetailOut(BaseModel):
@@ -229,6 +248,8 @@ class OpportunityDetailOut(BaseModel):
     score_explanation: str | None
     recommended_demo_module: str | None
     status: OpportunityStatus
+    opportunity_type: str = "job"
+    signal_reason: str | None = None
     people: list[PersonOut]
     contacts: list[ContactOut]
     signals: list[SignalOut]
@@ -469,13 +490,67 @@ async def _load_configured_channel_labels(db: AsyncSession) -> dict[str, str]:
     )
 
 
+def _resolve_opportunity_type(opp: Opportunity) -> str:
+    raw = str(getattr(opp, "opportunity_type", "") or "").strip().lower()
+    if raw in VALID_OPPORTUNITY_TRACKS:
+        return raw
+    return "job"
+
+
+def _normalize_opportunity_type_param(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "all":
+        return None
+    if cleaned not in VALID_OPPORTUNITY_TRACKS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid opportunity_type '{raw}'. Must be one of: freelance, job, internship.",
+        )
+    return cleaned
+
+
+def _compute_track_counts(rows: list[tuple[Opportunity, Company, str | None]]) -> dict[str, int]:
+    counts: dict[str, int] = {
+        "all": len(rows),
+        "freelance": 0,
+        "job": 0,
+        "internship": 0,
+    }
+    for opp, _company, _channel_code in rows:
+        track = _resolve_opportunity_type(opp)
+        counts[track] = counts.get(track, 0) + 1
+    return counts
+
+
+def _apply_company_filter(filters: list[Any], company: str | None) -> None:
+    if not company or not company.strip():
+        return
+    cleaned = company.strip()
+    try:
+        comp_uuid = uuid.UUID(cleaned)
+    except ValueError:
+        pattern = f"%{cleaned}%"
+        filters.append(
+            or_(
+                Company.name.ilike(pattern),
+                Company.canonical_domain.ilike(pattern),
+            )
+        )
+    else:
+        filters.append(Company.id == comp_uuid)
+
+
 @router.get("/opportunities", response_model=OpportunityListResponse)
 async def list_opportunities(
     db: Annotated[AsyncSession, Depends(get_db)],
     priority_tier: PriorityTier | None = None,
     state: OpportunityState | None = None,
     opp_status: Annotated[OpportunityStatus | None, Query(alias="status")] = None,
+    opportunity_type: str | None = None,
     channel: str | None = None,
+    company: str | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
     tz_offset_minutes: int = Query(0, ge=-840, le=840),
@@ -483,20 +558,23 @@ async def list_opportunities(
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ) -> OpportunityListResponse:
-    """List paginated opportunities with normalized channel metadata, date filters, and counts."""
+    """List paginated opportunities with track, channel, company, date filters, and counts."""
+    norm_track = _normalize_opportunity_type_param(opportunity_type)
+
     base_stmt = (
         select(Opportunity, Company, AcquisitionChannel.code)
         .join(Company, Opportunity.company_id == Company.id)
         .outerjoin(AcquisitionChannel, Opportunity.channel_id == AcquisitionChannel.id)
     )
 
-    filters = []
+    filters: list[Any] = []
     if priority_tier is not None:
         filters.append(Opportunity.priority_tier == priority_tier)
     if state is not None:
         filters.append(Opportunity.state == state)
     if opp_status is not None:
         filters.append(Opportunity.status == opp_status)
+    _apply_company_filter(filters, company)
     if search and search.strip():
         pattern = f"%{search.strip()}%"
         filters.append(
@@ -526,7 +604,7 @@ async def list_opportunities(
     available_date_set: set[str] = set()
     date_filtered_rows: list[tuple[Opportunity, Company, str | None]] = []
 
-    for opp, company, channel_code in all_rows:
+    for opp, comp, channel_code in all_rows:
         ch_slug, ch_label, discovered_at = classifications[opp.id]
         channel_labels[ch_slug] = ch_label
         base_channel_set.add(ch_slug)
@@ -536,10 +614,16 @@ async def list_opportunities(
             continue
         if date_to is not None and local_day > date_to:
             continue
-        date_filtered_rows.append((opp, company, channel_code))
+        date_filtered_rows.append((opp, comp, channel_code))
 
+    # Channel counts reflect active track + company + search + date filters (before channel filter).
+    rows_for_channel_counts = (
+        [row for row in date_filtered_rows if _resolve_opportunity_type(row[0]) == norm_track]
+        if norm_track is not None
+        else date_filtered_rows
+    )
     channel_counts: dict[str, int] = {slug: 0 for slug in sorted(base_channel_set)}
-    for opp, _company, _channel_code in date_filtered_rows:
+    for opp, _comp, _channel_code in rows_for_channel_counts:
         ch_slug, ch_label, _discovered_at = classifications[opp.id]
         channel_labels[ch_slug] = ch_label
         channel_counts[ch_slug] = channel_counts.get(ch_slug, 0) + 1
@@ -547,14 +631,24 @@ async def list_opportunities(
     if channel and channel.strip():
         req_slug = normalize_channel_slug(channel)
         req_raw_upper = channel.strip().upper()
-        matched_rows = [
-            (opp, company, channel_code)
-            for opp, company, channel_code in date_filtered_rows
+        channel_matched_rows = [
+            (opp, comp, channel_code)
+            for opp, comp, channel_code in date_filtered_rows
             if classifications[opp.id][0] == req_slug
             or (channel_code is not None and channel_code.upper() == req_raw_upper)
         ]
     else:
-        matched_rows = date_filtered_rows
+        channel_matched_rows = date_filtered_rows
+
+    # Per-track counts respect active Company/Channel/Date/Search filters.
+    track_counts = _compute_track_counts(channel_matched_rows)
+
+    if norm_track is not None:
+        matched_rows = [
+            row for row in channel_matched_rows if _resolve_opportunity_type(row[0]) == norm_track
+        ]
+    else:
+        matched_rows = channel_matched_rows
 
     total = len(matched_rows)
     page_rows = matched_rows[offset : offset + limit]
@@ -612,6 +706,8 @@ async def list_opportunities(
                 score_explanation=opp.score_explanation,
                 recommended_demo_module=opp.recommended_demo_module,
                 status=opp.status,
+                opportunity_type=_resolve_opportunity_type(opp),
+                signal_reason=getattr(opp, "signal_reason", None),
                 signals=signals_by_opp.get(opp.id, []),
                 evidence_count=evidence_counts.get(company.id, 0),
                 pending_outreach_count=pending_counts.get(opp.id, 0),
@@ -628,6 +724,7 @@ async def list_opportunities(
         offset=offset,
         channel_counts=channel_counts,
         channel_labels=channel_labels,
+        track_counts=track_counts,
         available_dates=available_dates,
     )
 
@@ -635,20 +732,34 @@ async def list_opportunities(
 @router.get("/opportunities/channels", response_model=OpportunityChannelsResponse)
 async def list_opportunity_channels(
     db: Annotated[AsyncSession, Depends(get_db)],
+    opportunity_type: str | None = None,
+    company: str | None = None,
 ) -> OpportunityChannelsResponse:
-    """Return exact opportunity counts and labels for every channel in the dataset."""
-    rows = (
-        await db.execute(
-            select(Opportunity, Company, AcquisitionChannel.code)
-            .join(Company, Opportunity.company_id == Company.id)
-            .outerjoin(AcquisitionChannel, Opportunity.channel_id == AcquisitionChannel.id)
-        )
-    ).all()
-    classifications, _ = await _classify_opportunities(db, list(rows))
+    """Return exact opportunity counts and labels for every channel and track."""
+    norm_track = _normalize_opportunity_type_param(opportunity_type)
+    stmt = (
+        select(Opportunity, Company, AcquisitionChannel.code)
+        .join(Company, Opportunity.company_id == Company.id)
+        .outerjoin(AcquisitionChannel, Opportunity.channel_id == AcquisitionChannel.id)
+    )
+    filters: list[Any] = []
+    _apply_company_filter(filters, company)
+    for flt in filters:
+        stmt = stmt.where(flt)
+
+    rows = list((await db.execute(stmt)).all())
+    track_counts = _compute_track_counts(rows)
+    filtered_rows = (
+        [r for r in rows if _resolve_opportunity_type(r[0]) == norm_track]
+        if norm_track is not None
+        else rows
+    )
+
+    classifications, _ = await _classify_opportunities(db, filtered_rows)
     configured_labels = await _load_configured_channel_labels(db)
     counts: dict[str, int] = {slug: 0 for slug in sorted(configured_labels.keys())}
     labels: dict[str, str] = dict(configured_labels)
-    for opp, _company, _channel_code in rows:
+    for opp, _company, _channel_code in filtered_rows:
         ch_slug, ch_label, _ = classifications[opp.id]
         counts[ch_slug] = counts.get(ch_slug, 0) + 1
         labels[ch_slug] = ch_label
@@ -656,7 +767,129 @@ async def list_opportunity_channels(
     return OpportunityChannelsResponse(
         channels=_sort_channel_counts(counts, labels),
         channel_counts=counts,
-        total=len(rows),
+        track_counts=track_counts,
+        total=len(filtered_rows),
+    )
+
+
+@router.post("/opportunities/prune-noise", response_model=PruneNoiseResponse)
+async def prune_noise_opportunities(
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> PruneNoiseResponse:
+    """Retroactively classify existing opportunities, purge NOISE_REJECT, and backfill tracks."""
+    rows = list(
+        (
+            await db.execute(
+                select(Opportunity, Company, AcquisitionChannel.code)
+                .join(Company, Opportunity.company_id == Company.id)
+                .outerjoin(AcquisitionChannel, Opportunity.channel_id == AcquisitionChannel.id)
+            )
+        ).all()
+    )
+    classifications, _ = await _classify_opportunities(db, rows)
+
+    opp_ids = [opp.id for opp, _, _ in rows]
+    company_ids = list({comp.id for _, comp, _ in rows})
+
+    sig_by_opp: dict[uuid.UUID, list[tuple[str, str, str | None, uuid.UUID]]] = {}
+    ev_by_signal: dict[uuid.UUID, list[tuple[str, str, dict[str, Any] | None, str | None]]] = {}
+    ev_by_company: dict[uuid.UUID, list[tuple[str, str, dict[str, Any] | None, str | None]]] = {}
+
+    if opp_ids:
+        sig_rows = (
+            await db.execute(
+                select(Signal, Source.name)
+                .outerjoin(Source, Signal.source_id == Source.id)
+                .where(Signal.opportunity_id.in_(opp_ids))
+            )
+        ).all()
+        for sig, src_name in sig_rows:
+            if sig.opportunity_id is not None:
+                sig_by_opp.setdefault(sig.opportunity_id, []).append(
+                    (sig.signal_type, sig.signal_category.value, src_name, sig.id)
+                )
+
+        ev_rows = (
+            await db.execute(
+                select(
+                    Evidence.signal_id,
+                    Evidence.company_id,
+                    Evidence.evidence_scope,
+                    Evidence.raw_excerpt,
+                    Evidence.structured_data,
+                    Source.name,
+                )
+                .outerjoin(Source, Evidence.source_id == Source.id)
+                .where(Evidence.company_id.in_(company_ids))
+            )
+        ).all()
+        for sig_id, comp_id, ev_scope, raw_excerpt, sdata, ev_src_name in ev_rows:
+            scope_val = ev_scope.value if hasattr(ev_scope, "value") else str(ev_scope)
+            item = (scope_val, raw_excerpt or "", sdata, ev_src_name)
+            if sig_id is not None:
+                ev_by_signal.setdefault(sig_id, []).append(item)
+            if comp_id is not None:
+                ev_by_company.setdefault(comp_id, []).append(item)
+
+    deleted_noise = 0
+    updated_tracks = 0
+    deleted_reasons: dict[str, int] = {}
+    surviving_rows: list[tuple[Opportunity, Company, str | None]] = []
+    affected_companies: dict[uuid.UUID, Company] = {}
+
+    for opp, company, channel_code in rows:
+        opp_sigs = sig_by_opp.get(opp.id, [])
+        opp_evs: list[tuple[str, str, dict[str, Any] | None, str | None]] = []
+        for _st, _sc, _sn, sig_id in opp_sigs:
+            opp_evs.extend(ev_by_signal.get(sig_id, []))
+        if not opp_evs:
+            opp_evs = ev_by_company.get(company.id, [])
+
+        ch_slug = classifications.get(opp.id, ("direct", "Direct", opp.created_at))[0]
+        intent = classify_existing_opportunity(
+            company_name=company.name,
+            signals=[(st, sc, sn) for st, sc, sn, _ in opp_sigs],
+            evidences=opp_evs,
+            channel_slug=ch_slug,
+        )
+        if intent.is_rejected:
+            reason = intent.reject_reason or "noise_reject"
+            deleted_reasons[reason] = deleted_reasons.get(reason, 0) + 1
+            deleted_noise += 1
+            affected_companies[company.id] = company
+            await db.delete(opp)
+        else:
+            changed = False
+            if getattr(opp, "opportunity_type", None) != intent.track:
+                opp.opportunity_type = intent.track
+                changed = True
+            if intent.signal_reason and getattr(opp, "signal_reason", None) != intent.signal_reason:
+                opp.signal_reason = intent.signal_reason
+                changed = True
+            if changed:
+                updated_tracks += 1
+            surviving_rows.append((opp, company, channel_code))
+
+    if deleted_noise > 0:
+        await db.flush()
+        surviving_company_ids = {comp.id for _o, comp, _c in surviving_rows}
+        for comp_id, comp in affected_companies.items():
+            if comp_id in surviving_company_ids:
+                continue
+            rem_count = await db.scalar(
+                select(func.count(Opportunity.id)).where(Opportunity.company_id == comp_id)
+            )
+            if not rem_count:
+                await db.delete(comp)
+
+    await db.commit()
+    return PruneNoiseResponse(
+        scanned=len(rows),
+        deleted_noise=deleted_noise,
+        updated_tracks=updated_tracks,
+        remaining=len(surviving_rows),
+        track_counts=_compute_track_counts(surviving_rows),
+        deleted_reasons=deleted_reasons,
     )
 
 
@@ -746,6 +979,8 @@ async def get_opportunity_detail(
         score_explanation=opp.score_explanation,
         recommended_demo_module=opp.recommended_demo_module,
         status=opp.status,
+        opportunity_type=_resolve_opportunity_type(opp),
+        signal_reason=getattr(opp, "signal_reason", None),
         people=[
             PersonOut(
                 id=p.id,

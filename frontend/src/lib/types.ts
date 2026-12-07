@@ -1,5 +1,14 @@
 export type PriorityTier = "A" | "B" | "C" | "REJECTED";
 
+export type OpportunityTrack = "freelance" | "job" | "internship";
+
+export interface TrackCounts {
+  all: number;
+  freelance: number;
+  job: number;
+  internship: number;
+}
+
 export type OpportunityState =
   | "ICP_MATCH"
   | "POTENTIAL_SIGNAL"
@@ -135,6 +144,8 @@ export interface OpportunityListItem {
   score_explanation: string | null;
   recommended_demo_module: string | null;
   status: OpportunityStatus;
+  opportunity_type: OpportunityTrack;
+  signal_reason: string | null;
   signals: SignalSummary[];
   evidence_count: number;
   pending_outreach_count: number;
@@ -149,6 +160,7 @@ export interface OpportunityListResponse {
   offset: number;
   channel_counts: Record<string, number>;
   channel_labels: Record<string, string>;
+  track_counts: TrackCounts;
   available_dates: string[];
 }
 

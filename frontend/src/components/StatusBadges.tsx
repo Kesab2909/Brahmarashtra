@@ -4,6 +4,7 @@ import type {
   OpportunityListItem,
   OpportunityState,
   OpportunityStatus,
+  OpportunityTrack,
   PriorityTier,
 } from "@/lib/types";
 
@@ -135,6 +136,51 @@ const CHANNEL_BADGE_STYLES: Record<string, string> = {
   funding_intel: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
   aws_partners: "border-amber-500/40 bg-amber-500/15 text-amber-300",
 };
+
+export function TrackBadge({ track }: { track: OpportunityTrack | string | undefined }) {
+  const normalized = (track ?? "job").toLowerCase();
+  const styles: Record<string, string> = {
+    freelance: "border-amber-500/45 bg-amber-500/15 text-amber-300",
+    job: "border-sky-500/45 bg-sky-500/15 text-sky-300",
+    internship: "border-violet-500/45 bg-violet-500/15 text-violet-300",
+  };
+  const labels: Record<string, string> = {
+    freelance: "Freelance",
+    job: "Job",
+    internship: "Internship",
+  };
+  const cls = styles[normalized] ?? "border-slate-700 bg-slate-800/80 text-slate-300";
+  const label = labels[normalized] ?? "Job";
+
+  return (
+    <span
+      className={`inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wide ${cls}`}
+    >
+      {label}
+    </span>
+  );
+}
+
+export function SignalReasonBadge({
+  reason,
+  isGithubHighIntent = false,
+}: {
+  reason: string | null | undefined;
+  isGithubHighIntent?: boolean;
+}) {
+  if (!reason) return null;
+  const cls = isGithubHighIntent
+    ? "border-cyan-400/50 bg-cyan-500/15 text-cyan-200"
+    : "border-slate-700 bg-slate-900/90 text-slate-300";
+
+  return (
+    <span
+      className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${cls}`}
+    >
+      {reason}
+    </span>
+  );
+}
 
 export function ChannelBadge({
   channel,

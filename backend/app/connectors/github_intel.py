@@ -23,6 +23,7 @@ from app.pipeline.normalizer import (
     normalize_github_org,
 )
 from app.pipeline.yaml_analyzer import analyze_workflow_yaml
+from app.services.intent_filter import classify_intent
 
 GITHUB_API_BASE = "https://api.github.com"
 _USER_AGENT = "ProjectBrahmastra-EngineA/0.1 (passive-github-intel)"
@@ -32,6 +33,120 @@ DEFAULT_WORKFLOW_QUERIES: tuple[str, ...] = (
     'path:.github/workflows "pull_request_target" "actions/checkout"',
     'path:.github/workflows "permissions: write-all"',
     'path:.github/workflows "terraform apply"',
+)
+
+DEFAULT_TRACK_A_ISSUE_QUERIES: tuple[tuple[str, str], ...] = (
+    (
+        "hiring_freelance",
+        'is:issue is:open ("hiring" OR "freelance" OR "contractor" OR "consultant" '
+        'OR "bounty" OR "paid" OR "audit") '
+        '("AWS" OR "Terraform" OR "Kubernetes" OR "OIDC" OR "DevSecOps" '
+        'OR "CI/CD" OR "PostgreSQL" OR "Security")',
+    ),
+    (
+        "internship",
+        'is:issue is:open ("internship" OR "intern" OR "summer 2027" OR "co-op") '
+        '("infrastructure" OR "cloud" OR "security" OR "kubernetes" OR "devops" OR "systems")',
+    ),
+)
+
+DEFAULT_TRACK_B_REMEDIATION_QUERIES: tuple[tuple[str, str, str, str, str], ...] = (
+    (
+        "oidc_iam",
+        'is:open ("AWS_ACCESS_KEY_ID" OR "rotate IAM keys" OR "OIDC" '
+        'OR "sts:AssumeRoleWithWebIdentity" OR "GitHub Actions security" OR "SOC 2") '
+        '("AWS" OR "IAM" OR "GitHub Actions")',
+        "github_remediation_oidc_pain",
+        "GitHub OIDC/IAM Pain",
+        "AWS-CICD-Security-Baseline",
+    ),
+    (
+        "pitr_dr",
+        'is:open ("PITR" OR "point-in-time recovery" OR "RDS backup" '
+        'OR "Postgres failover" OR "disaster recovery" OR "RPO/RTO")',
+        "github_remediation_pitr_pain",
+        "GitHub PITR/DR Pain",
+        "VaultSweep DR",
+    ),
+    (
+        "k8s_tf_hardening",
+        'is:open ("terraform drift" OR "EKS security" OR "IAM least privilege" '
+        'OR "CI/CD hardening")',
+        "github_remediation_k8s_tf_pain",
+        "GitHub K8s/Terraform Hardening",
+        "AWS-CICD-Security-Baseline",
+    ),
+)
+
+_TRACK_B_PAIN_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
+    "oidc_iam": (
+        (
+            "AWS_ACCESS_KEY_ID",
+            re.compile(r"\bAWS_ACCESS_KEY_ID\b|aws-access-key-id", re.IGNORECASE),
+        ),
+        (
+            "rotate IAM keys",
+            re.compile(
+                r"\brotate\s+iam\s+keys?\b|\blong[- ]lived\s+(?:aws|iam)\s+keys?\b",
+                re.IGNORECASE,
+            ),
+        ),
+        ("OIDC", re.compile(r"\boidc\b|\bopenid\s+connect\b", re.IGNORECASE)),
+        (
+            "sts:AssumeRoleWithWebIdentity",
+            re.compile(
+                r"sts:AssumeRoleWithWebIdentity|assume[-_ ]?role[-_ ]?with[-_ ]?web[-_ ]?identity",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "GitHub Actions security",
+            re.compile(
+                r"\bgithub\s+actions?\s+security\b|\bgithub\s+actions?\b",
+                re.IGNORECASE,
+            ),
+        ),
+        ("SOC 2", re.compile(r"\bsoc\s*2\b", re.IGNORECASE)),
+    ),
+    "pitr_dr": (
+        ("PITR", re.compile(r"\bpitr\b", re.IGNORECASE)),
+        (
+            "point-in-time recovery",
+            re.compile(r"\bpoint[- ]in[- ]time\s+recovery\b", re.IGNORECASE),
+        ),
+        ("RDS backup", re.compile(r"\brds\s+backup\b|\brds\b", re.IGNORECASE)),
+        (
+            "Postgres failover",
+            re.compile(
+                r"\bpostgres(?:ql)?\s+failover\b|\bpostgres(?:ql)?\b",
+                re.IGNORECASE,
+            ),
+        ),
+        ("disaster recovery", re.compile(r"\bdisaster\s+recovery\b", re.IGNORECASE)),
+        ("RPO/RTO", re.compile(r"\brpo/?rto\b|\brpo\b|\brto\b", re.IGNORECASE)),
+    ),
+    "k8s_tf_hardening": (
+        ("terraform drift", re.compile(r"\bterraform\s+drift\b|\biac\s+drift\b", re.IGNORECASE)),
+        ("EKS security", re.compile(r"\beks\s+security\b|\beks\b|\bkubernetes\b", re.IGNORECASE)),
+        (
+            "IAM least privilege",
+            re.compile(r"\biam\s+least\s+privilege\b|\bleast[- ]privilege\b", re.IGNORECASE),
+        ),
+        (
+            "CI/CD hardening",
+            re.compile(
+                r"\bci/?cd\s+hardening\b|\bsupply[- ]chain\s+hardening\b",
+                re.IGNORECASE,
+            ),
+        ),
+    ),
+}
+
+_TRACK_B_MIN_STARS = 15
+_TRACK_B_RECENT_ORG_COMMIT_DAYS = 14
+_GENERIC_FEATURE_REQ_RE = re.compile(
+    r"^(?:feat(?:ure)?|docs?|chore|style|refactor)\s*:",
+    re.IGNORECASE,
 )
 
 _LOCATION_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -279,8 +394,53 @@ def _extract_contact_from_user_profile(user_data: dict[str, Any]) -> dict[str, A
     }
 
 
+def _is_qualified_track_b_repo(
+    repo_meta: dict[str, Any],
+    owner_profile: dict[str, Any] | None,
+    now: datetime,
+) -> bool:
+    """Require non-fork, non-archived commercial repo with >=15 stars or org commit <14d."""
+    if repo_meta.get("fork") is True or repo_meta.get("archived") is True:
+        return False
+    if not _is_commercial_owner(owner_profile, repo_meta):
+        return False
+
+    stars = int(repo_meta.get("stargazers_count") or 0)
+    owner_type = (
+        (owner_profile or {}).get("type")
+        or (repo_meta.get("owner") or {}).get("type")
+        or ""
+    )
+    pushed_at = _parse_gh_timestamp(repo_meta.get("pushed_at"))
+    recent_org_commits = (
+        owner_type == "Organization"
+        and pushed_at is not None
+        and pushed_at >= (now - timedelta(days=_TRACK_B_RECENT_ORG_COMMIT_DAYS))
+    )
+    return stars >= _TRACK_B_MIN_STARS or recent_org_commits
+
+
+def _extract_track_b_pain_signals(text: str, category: str) -> list[str]:
+    """Return exact matched remediation pain keywords for a Track B category."""
+    patterns = _TRACK_B_PAIN_PATTERNS.get(category, ())
+    return [label for label, pat in patterns if pat.search(text)]
+
+
+def _extract_repo_full_name_from_issue(item: dict[str, Any]) -> str:
+    """Extract `owner/repo` from GitHub search/issues payload."""
+    repo_obj = item.get("repository")
+    if isinstance(repo_obj, dict) and repo_obj.get("full_name"):
+        return str(repo_obj["full_name"]).strip()
+    repo_url = str(item.get("repository_url") or "").strip()
+    if "/repos/" in repo_url:
+        return repo_url.split("/repos/", 1)[-1].strip("/")
+    html_url = str(item.get("html_url") or "").strip()
+    match = re.search(r"github\.com/([^/]+/[^/]+)/", html_url)
+    return match.group(1) if match else ""
+
+
 class GitHubIntelConnector(BaseConnector):
-    """Passive GitHub REST connector inspecting public workflows and Actions advisories."""
+    """Multi-signal GitHub Discovery Engine (Workflows, Hiring/Bounty Issues, B2B Pain)."""
 
     source_name = "github_intel"
     _run_rotation: int = 0
@@ -293,6 +453,7 @@ class GitHubIntelConnector(BaseConnector):
         max_results_per_query: int = 10,
         include_advisories: bool = True,
         queries: tuple[str, ...] = DEFAULT_WORKFLOW_QUERIES,
+        enable_lead_intel: bool = True,
     ) -> None:
         self._token = settings.GITHUB_TOKEN if token is None else token
         self._transport = transport
@@ -300,8 +461,11 @@ class GitHubIntelConnector(BaseConnector):
         self._max_results_per_query = max_results_per_query
         self._include_advisories = include_advisories
         self._queries = queries
+        self._enable_lead_intel = enable_lead_intel
+        self._etag_cache: dict[str, tuple[str, Any]] = {}
+        self._last_cursor_at: datetime | None = None
 
-    def _build_headers(self) -> dict[str, str]:
+    def _build_headers(self, etag: str | None = None) -> dict[str, str]:
         headers = {
             "User-Agent": _USER_AGENT,
             "Accept": "application/vnd.github+json",
@@ -309,7 +473,40 @@ class GitHubIntelConnector(BaseConnector):
         }
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
+        if etag:
+            headers["If-None-Match"] = etag
         return headers
+
+    async def _search_github_get(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        params: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Execute a GET request with ETag caching and polite rate-limit signaling.
+
+        Returns `(json_dict, rate_limited)`.
+        """
+        cache_key = f"{url}?{sorted(params.items())}"
+        cached_entry = self._etag_cache.get(cache_key)
+        headers = self._build_headers(etag=cached_entry[0] if cached_entry else None)
+
+        resp = await client.get(url, params=params, headers=headers)
+        if resp.status_code == 304 and cached_entry is not None:
+            return cached_entry[1], False
+        if resp.status_code in {401, 403, 429}:
+            return None, True
+        if resp.status_code != 200:
+            return None, False
+
+        data = resp.json()
+        if isinstance(data, dict):
+            etag = resp.headers.get("ETag")
+            if etag:
+                self._etag_cache[cache_key] = (etag, data)
+            remaining = resp.headers.get("X-RateLimit-Remaining")
+            return data, remaining == "0"
+        return None, False
 
     async def _fetch_repo_metadata(
         self,
@@ -506,12 +703,588 @@ class GitHubIntelConnector(BaseConnector):
                 deduped.append(q)
         return deduped
 
+    async def _build_org_context(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        full_name: str,
+        repo_meta: dict[str, Any] | None,
+        owner_login: str,
+        owner_profile: dict[str, Any] | None,
+        user_cache: dict[str, dict[str, Any] | None],
+        contacts_cache: dict[str, list[dict[str, Any]]],
+        extra_user_stubs: list[dict[str, Any]] | None = None,
+        tech_flags: dict[str, bool] | None = None,
+    ) -> tuple[str, str | None, str, str | None, dict[str, Any], list[dict[str, Any]]]:
+        """Extract normalized domain, country, org_profile, and non-bot contacts."""
+        github_org = normalize_github_org(owner_login or full_name)
+        homepage_raw = (repo_meta or {}).get("homepage")
+        blog_raw = owner_profile.get("blog") if owner_profile is not None else None
+        homepage_domain = _normalize_commercial_domain(homepage_raw)
+        blog_domain = _normalize_commercial_domain(blog_raw)
+        domain_hint = homepage_domain or blog_domain
+
+        country_code = (
+            infer_country_code(owner_profile.get("location"))
+            if owner_profile is not None
+            else None
+        )
+        company_display = (
+            str(owner_profile.get("name") or "").strip()
+            if owner_profile is not None
+            else ""
+        ) or (owner_login or full_name.split("/", 1)[0])
+        owner_bio = (
+            owner_profile.get("bio") or owner_profile.get("description")
+            if owner_profile is not None
+            else None
+        )
+        public_repos = (
+            owner_profile.get("public_repos")
+            if owner_profile is not None
+            else None
+        )
+
+        contacts = await _fetch_safe_contacts(
+            self,
+            client,
+            owner_login,
+            full_name,
+            owner_profile,
+            user_cache,
+            contacts_cache,
+        )
+        if extra_user_stubs:
+            seen_gh = {c.get("github_username") for c in contacts if c.get("github_username")}
+            extra_contacts = await self._resolve_logins_to_contacts(
+                client, extra_user_stubs, user_cache
+            )
+            for ec in extra_contacts:
+                if ec.get("github_username") not in seen_gh:
+                    contacts.append(ec)
+                    seen_gh.add(ec.get("github_username"))
+
+        website = str(homepage_raw or blog_raw or "").strip() or (
+            f"https://{domain_hint}" if domain_hint else None
+        )
+        stack: dict[str, Any] = {
+            "is_b2b_saas": True,
+            "github": True,
+            **(tech_flags or {}),
+        }
+        org_profile: dict[str, Any] = {
+            "company_name": company_display,
+            "domain_hint": domain_hint,
+            "website": website,
+            "country_code": country_code,
+            "bio": owner_bio,
+            "public_repos": public_repos,
+            "owner_type": (
+                owner_profile.get("type") if owner_profile is not None else None
+            ),
+            "is_b2b_saas": True,
+            "employee_count_est": 25,
+            "tech_stack": stack,
+        }
+        return github_org, domain_hint, company_display, country_code, org_profile, contacts
+
+    async def _fetch_track_a_discussions(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        now: datetime,
+        cap: int,
+        seen_urls: set[str],
+        repo_cache: dict[str, dict[str, Any]],
+        user_cache: dict[str, dict[str, Any] | None],
+        contacts_cache: dict[str, list[dict[str, Any]]],
+    ) -> list[RawSignalPayload]:
+        """Query GitHub GraphQL Discussions for hiring/freelance/bounty/internship threads."""
+        if not self._token or cap <= 0:
+            return []
+
+        gql_query = """
+        query($searchQuery: String!, $first: Int!) {
+          search(query: $searchQuery, type: DISCUSSION, first: $first) {
+            nodes {
+              ... on Discussion {
+                id
+                title
+                url
+                bodyText
+                createdAt
+                author { login }
+                labels(first: 5) { nodes { name } }
+                repository { nameWithOwner isArchived isFork }
+              }
+            }
+          }
+        }
+        """
+        search_str = (
+            '("hiring" OR "freelance" OR "contractor" OR "bounty" OR "internship") '
+            '("AWS" OR "Terraform" OR "Kubernetes" OR "Security" OR "DevOps")'
+        )
+        try:
+            resp = await client.post(
+                f"{GITHUB_API_BASE}/graphql",
+                json={
+                    "query": gql_query,
+                    "variables": {"searchQuery": search_str, "first": min(cap, 15)},
+                },
+            )
+            if resp.status_code != 200:
+                return []
+            body = resp.json()
+            nodes = (((body or {}).get("data") or {}).get("search") or {}).get("nodes") or []
+        except (httpx.HTTPError, ValueError, TypeError):
+            return []
+
+        results: list[RawSignalPayload] = []
+        for node in nodes:
+            if len(results) >= cap or not isinstance(node, dict):
+                break
+            html_url = str(node.get("url") or "").strip()
+            title = str(node.get("title") or "").strip()
+            repo_obj = node.get("repository") or {}
+            full_name = str(repo_obj.get("nameWithOwner") or "").strip()
+            if not html_url or not title or not full_name or html_url in seen_urls:
+                continue
+            if repo_obj.get("isArchived") is True or repo_obj.get("isFork") is True:
+                continue
+
+            author_stub = node.get("author") or {}
+            author_login = str(author_stub.get("login") or "").strip()
+            if author_login and self._is_bot_login(author_stub, author_login):
+                continue
+
+            label_nodes = ((node.get("labels") or {}).get("nodes")) or []
+            label_names = [
+                str(lbl.get("name") or "") for lbl in label_nodes if isinstance(lbl, dict)
+            ]
+            body_text = str(node.get("bodyText") or "").strip()
+
+            classification = classify_intent(
+                source_name=self.source_name,
+                signal_type="github_hiring_discussion",
+                evidence_scope=EvidenceScope.PUBLIC_FORUM_POST.value,
+                title=title,
+                excerpt=f"[GITHUB DISCUSSION] {title} ({full_name})",
+                body=body_text[:1200],
+                platform="github",
+                channel="github",
+                author=author_login,
+                labels=label_names,
+            )
+            if classification.is_rejected:
+                continue
+
+            seen_urls.add(html_url)
+            repo_meta = await self._fetch_repo_metadata(client, full_name, repo_cache)
+            owner_login = full_name.split("/", 1)[0]
+            owner_profile = await self._fetch_user_profile(client, owner_login, user_cache)
+            if owner_profile is not None and _is_non_icp_profile(owner_profile):
+                continue
+
+            github_org, domain_hint, company_display, country_code, org_profile, contacts = (
+                await self._build_org_context(
+                    client,
+                    full_name=full_name,
+                    repo_meta=repo_meta,
+                    owner_login=owner_login,
+                    owner_profile=owner_profile,
+                    user_cache=user_cache,
+                    contacts_cache=contacts_cache,
+                    extra_user_stubs=[{"login": author_login}] if author_login else None,
+                )
+            )
+            captured_at = _parse_gh_timestamp(node.get("createdAt")) or now
+            sig_cat = (
+                SignalCategory.HIRING
+                if classification.track in {"job", "internship"}
+                else SignalCategory.ACTIVE_DEMAND
+            )
+            ev_scope = (
+                EvidenceScope.JOB_POST
+                if classification.track in {"job", "internship"}
+                else EvidenceScope.PUBLIC_FORUM_POST
+            )
+            results.append(
+                RawSignalPayload(
+                    source_name=self.source_name,
+                    external_id=f"gh_disc:{node.get('id') or html_url}",
+                    source_url=html_url,
+                    company_name=company_display,
+                    domain_hint=domain_hint,
+                    github_org_hint=github_org,
+                    signal_type="github_hiring_discussion",
+                    signal_category=sig_cat,
+                    evidence_scope=ev_scope,
+                    raw_excerpt=f"[GITHUB DISCUSSION] {title} — {body_text[:240]}".strip(" —"),
+                    structured_data={
+                        "platform": "github",
+                        "channel": "github",
+                        "signal_track": "track_a_hiring",
+                        "opportunity_type": classification.track,
+                        "signal_reason": classification.signal_reason or "GitHub Hiring Discussion",
+                        "repo_name": full_name,
+                        "issue_title": title,
+                        "labels": label_names,
+                        "author": author_login,
+                        "has_github_issue_channel": True,
+                        "org_profile": org_profile,
+                        "contacts": contacts,
+                        **({"country_code": country_code} if country_code else {}),
+                    },
+                    captured_at=captured_at,
+                )
+            )
+        return results
+
+    async def _fetch_track_a_leads(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        now: datetime,
+        cap: int,
+        seen_urls: set[str],
+        repo_cache: dict[str, dict[str, Any]],
+        user_cache: dict[str, dict[str, Any] | None],
+        contacts_cache: dict[str, list[dict[str, Any]]],
+    ) -> list[RawSignalPayload]:
+        """Signal Track A: Direct hiring, freelance, bounty, and internship issues."""
+        if cap <= 0:
+            return []
+        payloads: list[RawSignalPayload] = []
+        per_page = min(max(cap, 10), 30)
+
+        for bucket, query in DEFAULT_TRACK_A_ISSUE_QUERIES:
+            if len(payloads) >= cap:
+                break
+            data, rate_limited = await self._search_github_get(
+                client,
+                f"{GITHUB_API_BASE}/search/issues",
+                {"q": query, "sort": "updated", "order": "desc", "per_page": per_page},
+            )
+            items = data.get("items", []) if isinstance(data, dict) else []
+            for item in items:
+                if len(payloads) >= cap:
+                    break
+                if not isinstance(item, dict) or "pull_request" in item:
+                    continue
+                html_url = str(item.get("html_url") or "").strip()
+                title = str(item.get("title") or "").strip()
+                full_name = _extract_repo_full_name_from_issue(item)
+                if not html_url or not title or not full_name or html_url in seen_urls:
+                    continue
+
+                user_stub = item.get("user") or {}
+                author_login = str(user_stub.get("login") or "").strip()
+                author_type = str(user_stub.get("type") or "").strip()
+                if author_login and self._is_bot_login(user_stub, author_login):
+                    continue
+
+                label_names = [
+                    str(lbl.get("name") if isinstance(lbl, dict) else lbl).strip()
+                    for lbl in (item.get("labels") or [])
+                    if lbl
+                ]
+                body = str(item.get("body") or "").strip()
+                if _GENERIC_FEATURE_REQ_RE.match(title) and not any(
+                    k in f"{title} {' '.join(label_names)}".lower()
+                    for k in ("hiring", "bounty", "freelance", "contractor", "paid", "intern")
+                ):
+                    continue
+
+                classification = classify_intent(
+                    source_name=self.source_name,
+                    signal_type="github_hiring_issue",
+                    evidence_scope=EvidenceScope.PUBLIC_REPO_INDICATOR.value,
+                    title=title,
+                    excerpt=f"[GITHUB ISSUE] {title} ({full_name})",
+                    body=body[:1200],
+                    platform="github",
+                    channel="github",
+                    author=author_login,
+                    author_type=author_type,
+                    labels=label_names,
+                )
+                if classification.is_rejected:
+                    continue
+
+                repo_meta = await self._fetch_repo_metadata(client, full_name, repo_cache)
+                if repo_meta is not None and (
+                    repo_meta.get("fork") is True or repo_meta.get("archived") is True
+                ):
+                    continue
+                owner_login = (
+                    str((repo_meta or {}).get("owner", {}).get("login") or "").strip()
+                    or full_name.split("/", 1)[0]
+                )
+                owner_profile = await self._fetch_user_profile(client, owner_login, user_cache)
+                if owner_profile is not None and _is_non_icp_profile(owner_profile):
+                    continue
+
+                seen_urls.add(html_url)
+                github_org, domain_hint, company_display, country_code, org_profile, contacts = (
+                    await self._build_org_context(
+                        client,
+                        full_name=full_name,
+                        repo_meta=repo_meta,
+                        owner_login=owner_login,
+                        owner_profile=owner_profile,
+                        user_cache=user_cache,
+                        contacts_cache=contacts_cache,
+                        extra_user_stubs=[user_stub] if author_login else None,
+                    )
+                )
+                captured_at = _parse_gh_timestamp(item.get("created_at")) or now
+                sig_cat = (
+                    SignalCategory.HIRING
+                    if classification.track in {"job", "internship"}
+                    else SignalCategory.ACTIVE_DEMAND
+                )
+                ev_scope = (
+                    EvidenceScope.JOB_POST
+                    if classification.track in {"job", "internship"}
+                    else EvidenceScope.PUBLIC_REPO_INDICATOR
+                )
+                default_reason = (
+                    "GitHub Internship Issue"
+                    if classification.track == "internship"
+                    else (
+                        "GitHub Bounty/Consulting Issue"
+                        if classification.track == "freelance"
+                        else "GitHub Hiring Issue"
+                    )
+                )
+                payloads.append(
+                    RawSignalPayload(
+                        source_name=self.source_name,
+                        external_id=f"gh_issue_a:{full_name}#{item.get('number') or html_url}",
+                        source_url=html_url,
+                        company_name=company_display,
+                        domain_hint=domain_hint,
+                        github_org_hint=github_org,
+                        signal_type="github_hiring_issue",
+                        signal_category=sig_cat,
+                        evidence_scope=ev_scope,
+                        raw_excerpt=f"[GITHUB ISSUE] {title} — {body[:240]}".strip(" —"),
+                        structured_data={
+                            "platform": "github",
+                            "channel": "github",
+                            "signal_track": "track_a_hiring",
+                            "track_a_bucket": bucket,
+                            "opportunity_type": classification.track,
+                            "signal_reason": classification.signal_reason or default_reason,
+                            "repo_name": full_name,
+                            "issue_number": item.get("number"),
+                            "issue_title": title,
+                            "labels": label_names,
+                            "author": author_login,
+                            "has_github_issue_channel": True,
+                            "org_profile": org_profile,
+                            "contacts": contacts,
+                            **({"country_code": country_code} if country_code else {}),
+                        },
+                        captured_at=captured_at,
+                    )
+                )
+            if rate_limited:
+                break
+
+        if len(payloads) < cap:
+            disc_payloads = await self._fetch_track_a_discussions(
+                client,
+                now=now,
+                cap=cap - len(payloads),
+                seen_urls=seen_urls,
+                repo_cache=repo_cache,
+                user_cache=user_cache,
+                contacts_cache=contacts_cache,
+            )
+            payloads.extend(disc_payloads)
+
+        return payloads
+
+    async def _fetch_track_b_leads(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        now: datetime,
+        cap: int,
+        seen_urls: set[str],
+        repo_cache: dict[str, dict[str, Any]],
+        user_cache: dict[str, dict[str, Any] | None],
+        contacts_cache: dict[str, list[dict[str, Any]]],
+    ) -> list[RawSignalPayload]:
+        """Signal Track B: High-intent B2B security & infra remediation triggers."""
+        if cap <= 0:
+            return []
+        payloads: list[RawSignalPayload] = []
+        per_page = min(max(cap, 10), 30)
+
+        for (
+            category,
+            query,
+            signal_type,
+            signal_reason,
+            proof_angle,
+        ) in DEFAULT_TRACK_B_REMEDIATION_QUERIES:
+            if len(payloads) >= cap:
+                break
+            data, rate_limited = await self._search_github_get(
+                client,
+                f"{GITHUB_API_BASE}/search/issues",
+                {"q": query, "sort": "updated", "order": "desc", "per_page": per_page},
+            )
+            items = data.get("items", []) if isinstance(data, dict) else []
+            for item in items:
+                if len(payloads) >= cap:
+                    break
+                if not isinstance(item, dict) or "pull_request" in item:
+                    continue
+                html_url = str(item.get("html_url") or "").strip()
+                title = str(item.get("title") or "").strip()
+                full_name = _extract_repo_full_name_from_issue(item)
+                if not html_url or not title or not full_name or html_url in seen_urls:
+                    continue
+
+                user_stub = item.get("user") or {}
+                author_login = str(user_stub.get("login") or "").strip()
+                author_type = str(user_stub.get("type") or "").strip()
+                if author_login and self._is_bot_login(user_stub, author_login):
+                    continue
+
+                body = str(item.get("body") or "").strip()
+                combined_text = f"{title}\n{body}"
+                pain_signals = _extract_track_b_pain_signals(combined_text, category)
+                if not pain_signals:
+                    continue
+
+                label_names = [
+                    str(lbl.get("name") if isinstance(lbl, dict) else lbl).strip()
+                    for lbl in (item.get("labels") or [])
+                    if lbl
+                ]
+                classification = classify_intent(
+                    source_name=self.source_name,
+                    signal_type=signal_type,
+                    evidence_scope=EvidenceScope.PUBLIC_REPO_INDICATOR.value,
+                    title=title,
+                    excerpt=f"[GITHUB REMEDIATION] {title}",
+                    body=body[:1200],
+                    platform="github",
+                    channel="github",
+                    author=author_login,
+                    author_type=author_type,
+                    labels=label_names,
+                    structured_data={
+                        "signal_track": "track_b_remediation",
+                        "signal_reason": signal_reason,
+                        "proof_of_work_angle": proof_angle,
+                    },
+                )
+                if classification.is_rejected:
+                    continue
+
+                repo_meta = await self._fetch_repo_metadata(client, full_name, repo_cache)
+                if repo_meta is None:
+                    continue
+                owner_login = (
+                    str((repo_meta.get("owner") or {}).get("login") or "").strip()
+                    or full_name.split("/", 1)[0]
+                )
+                owner_profile = await self._fetch_user_profile(client, owner_login, user_cache)
+                if not _is_qualified_track_b_repo(repo_meta, owner_profile, now):
+                    continue
+
+                seen_urls.add(html_url)
+                combined_lower = combined_text.lower()
+                tech_flags = {
+                    "aws": (
+                        category == "oidc_iam"
+                        or "aws" in combined_lower
+                        or "rds" in combined_lower
+                    ),
+                    "terraform": (
+                        category == "k8s_tf_hardening"
+                        or "terraform" in combined_lower
+                    ),
+                    "kubernetes": (
+                        "eks" in combined_lower
+                        or "kubernetes" in combined_lower
+                    ),
+                    "postgresql": (
+                        "postgres" in combined_lower
+                        or "pitr" in combined_lower
+                    ),
+                }
+                github_org, domain_hint, company_display, country_code, org_profile, contacts = (
+                    await self._build_org_context(
+                        client,
+                        full_name=full_name,
+                        repo_meta=repo_meta,
+                        owner_login=owner_login,
+                        owner_profile=owner_profile,
+                        user_cache=user_cache,
+                        contacts_cache=contacts_cache,
+                        extra_user_stubs=[user_stub] if author_login else None,
+                        tech_flags=tech_flags,
+                    )
+                )
+                captured_at = _parse_gh_timestamp(item.get("created_at")) or now
+                pain_summary = ", ".join(pain_signals[:5])
+                payloads.append(
+                    RawSignalPayload(
+                        source_name=self.source_name,
+                        external_id=(
+                            f"gh_pain_b:{category}:{full_name}#{item.get('number') or html_url}"
+                        ),
+                        source_url=html_url,
+                        company_name=company_display,
+                        domain_hint=domain_hint,
+                        github_org_hint=github_org,
+                        signal_type=signal_type,
+                        signal_category=SignalCategory.ACTIVE_DEMAND,
+                        evidence_scope=EvidenceScope.PUBLIC_REPO_INDICATOR,
+                        raw_excerpt=(
+                            f"[{signal_reason}] {title} ({full_name}) — pain: {pain_summary}"
+                        )[:500],
+                        structured_data={
+                            "platform": "github",
+                            "channel": "github",
+                            "signal_track": "track_b_remediation",
+                            "remediation_category": category,
+                            "opportunity_type": "freelance",
+                            "signal_reason": signal_reason,
+                            "matched_pain_signals": pain_signals,
+                            "proof_of_work_angle": proof_angle,
+                            "repo_name": full_name,
+                            "repo_stars": int(repo_meta.get("stargazers_count") or 0),
+                            "issue_number": item.get("number"),
+                            "issue_title": title,
+                            "labels": label_names,
+                            "author": author_login,
+                            "has_github_issue_channel": True,
+                            "org_profile": org_profile,
+                            "contacts": contacts,
+                            **({"country_code": country_code} if country_code else {}),
+                        },
+                        captured_at=captured_at,
+                    )
+                )
+            if rate_limited:
+                break
+
+        return payloads
+
     async def fetch_new(
         self,
         since: datetime,
         limit: int = 25,
     ) -> list[RawSignalPayload]:
-        """Search public workflow files, enrich org/contacts, and correlate Actions advisories."""
+        """Search workflows, Track A hiring/bounty issues, Track B B2B pain, and advisories."""
         since_utc = since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)
         now = datetime.now(UTC)
 
@@ -525,6 +1298,7 @@ class GitHubIntelConnector(BaseConnector):
         user_cache: dict[str, dict[str, Any] | None] = {}
         contacts_cache: dict[str, list[dict[str, Any]]] = {}
         seen_files: set[str] = set()
+        seen_urls: set[str] = set()
 
         async with httpx.AsyncClient(
             transport=self._transport,
@@ -536,30 +1310,32 @@ class GitHubIntelConnector(BaseConnector):
 
             effective_queries = self._build_effective_queries(advisory_payloads)
             multi_query = len(effective_queries) > 1
+            workflow_cap = max(5, limit // 2) if (limit > 0 and self._enable_lead_intel) else limit
             per_query_cap = (
-                max(3, limit // len(effective_queries)) if (limit > 0 and multi_query) else limit
+                max(3, workflow_cap // len(effective_queries))
+                if (workflow_cap > 0 and multi_query)
+                else workflow_cap
             )
 
             for query in effective_queries:
-                if limit > 0 and len(payloads) >= limit:
+                if workflow_cap > 0 and len(payloads) >= workflow_cap:
                     break
                 query_added = 0
-                search_resp = await client.get(
+                search_data, rate_limited = await self._search_github_get(
+                    client,
                     f"{GITHUB_API_BASE}/search/code",
-                    params={
+                    {
                         "q": query,
                         "sort": "indexed",
                         "per_page": per_page,
                         "page": page,
                     },
                 )
-                if search_resp.status_code in {401, 403, 422, 429}:
-                    # Unauthenticated code search or rate-limit hit: degrade gracefully.
+                if rate_limited:
                     break
-                if search_resp.status_code != 200:
+                if search_data is None:
                     continue
 
-                search_data = search_resp.json()
                 items = search_data.get("items", []) if isinstance(search_data, dict) else []
                 if (
                     not items
@@ -567,21 +1343,21 @@ class GitHubIntelConnector(BaseConnector):
                     and isinstance(search_data, dict)
                     and int(search_data.get("total_count") or 0) > 0
                 ):
-                    fallback_resp = await client.get(
+                    fb_data, _ = await self._search_github_get(
+                        client,
                         f"{GITHUB_API_BASE}/search/code",
-                        params={
+                        {
                             "q": query,
                             "sort": "indexed",
                             "per_page": per_page,
                             "page": 1,
                         },
                     )
-                    if fallback_resp.status_code == 200:
-                        fb_data = fallback_resp.json()
-                        items = fb_data.get("items", []) if isinstance(fb_data, dict) else []
+                    if isinstance(fb_data, dict):
+                        items = fb_data.get("items", [])
 
                 for item in items:
-                    if limit > 0 and len(payloads) >= limit:
+                    if workflow_cap > 0 and len(payloads) >= workflow_cap:
                         break
                     if per_query_cap > 0 and query_added >= per_query_cap:
                         break
@@ -635,46 +1411,6 @@ class GitHubIntelConnector(BaseConnector):
                     if not candidates and not correlated_advisories:
                         continue
 
-                    github_org = normalize_github_org(owner_login or full_name)
-                    homepage_domain = _normalize_commercial_domain(repo_meta.get("homepage"))
-                    blog_domain = (
-                        _normalize_commercial_domain(owner_profile.get("blog"))
-                        if owner_profile is not None
-                        else None
-                    )
-                    domain_hint = homepage_domain or blog_domain
-
-                    country_code = (
-                        infer_country_code(owner_profile.get("location"))
-                        if owner_profile is not None
-                        else None
-                    )
-                    company_display = (
-                        str(owner_profile.get("name") or "").strip()
-                        if owner_profile is not None
-                        else ""
-                    ) or (owner_login or full_name.split("/", 1)[0])
-                    owner_bio = (
-                        owner_profile.get("bio") or owner_profile.get("description")
-                        if owner_profile is not None
-                        else None
-                    )
-                    public_repos = (
-                        owner_profile.get("public_repos")
-                        if owner_profile is not None
-                        else None
-                    )
-
-                    contacts = await _fetch_safe_contacts(
-                        self,
-                        client,
-                        owner_login,
-                        full_name,
-                        owner_profile,
-                        user_cache,
-                        contacts_cache,
-                    )
-
                     yaml_lower = yaml_text.lower()
                     uses_aws = "aws" in yaml_lower or any(
                         c.finding_type.value
@@ -686,25 +1422,23 @@ class GitHubIntelConnector(BaseConnector):
                         in {"MISSING_IAC_SCANNER", "TERRAFORM_MISCONFIGURATION"}
                         for c in candidates
                     )
-
-                    org_profile: dict[str, Any] = {
-                        "company_name": company_display,
-                        "domain_hint": domain_hint,
-                        "country_code": country_code,
-                        "bio": owner_bio,
-                        "public_repos": public_repos,
-                        "owner_type": (
-                            owner_profile.get("type") if owner_profile is not None else None
-                        ),
-                        "is_b2b_saas": True,
-                        "employee_count_est": 25,
-                        "tech_stack": {
-                            "is_b2b_saas": True,
-                            "github": True,
-                            "aws": uses_aws,
-                            "terraform": uses_terraform,
-                        },
-                    }
+                    (
+                        github_org,
+                        domain_hint,
+                        company_display,
+                        country_code,
+                        org_profile,
+                        contacts,
+                    ) = await self._build_org_context(
+                        client,
+                        full_name=full_name,
+                        repo_meta=repo_meta,
+                        owner_login=owner_login,
+                        owner_profile=owner_profile,
+                        user_cache=user_cache,
+                        contacts_cache=contacts_cache,
+                        tech_flags={"aws": uses_aws, "terraform": uses_terraform},
+                    )
 
                     serialized_findings = [
                         {
@@ -727,7 +1461,21 @@ class GitHubIntelConnector(BaseConnector):
                             else f"[CVE_CORRELATED] {ghsa_list} in {file_path}"
                         )
 
+                    wf_reason = (
+                        "GitHub OIDC/IAM Pain"
+                        if any(
+                            c.finding_type.value
+                            in {"STATIC_AWS_CREDENTIALS", "OIDC_MISCONFIGURATION"}
+                            for c in candidates
+                        )
+                        else "GitHub Workflow Security Gap"
+                    )
                     structured_data: dict[str, Any] = {
+                        "platform": "github",
+                        "channel": "github",
+                        "opportunity_type": "freelance",
+                        "signal_reason": wf_reason,
+                        "proof_of_work_angle": "AWS-CICD-Security-Baseline",
                         "repo_name": full_name,
                         "file_path": file_path,
                         "default_branch": default_branch,
@@ -742,6 +1490,7 @@ class GitHubIntelConnector(BaseConnector):
                     if country_code is not None:
                         structured_data["country_code"] = country_code
 
+                    seen_urls.add(str(html_url))
                     query_added += 1
                     payloads.append(
                         RawSignalPayload(
@@ -760,9 +1509,38 @@ class GitHubIntelConnector(BaseConnector):
                         )
                     )
 
+            if self._enable_lead_intel:
+                remaining = max(0, limit - len(payloads)) if limit > 0 else 20
+                if remaining > 0:
+                    track_b_cap = max(3, (remaining * 2) // 3)
+                    track_b_payloads = await self._fetch_track_b_leads(
+                        client,
+                        now=now,
+                        cap=track_b_cap,
+                        seen_urls=seen_urls,
+                        repo_cache=repo_cache,
+                        user_cache=user_cache,
+                        contacts_cache=contacts_cache,
+                    )
+                    payloads.extend(track_b_payloads)
+
+                    track_a_cap = max(0, remaining - len(track_b_payloads))
+                    if track_a_cap > 0:
+                        track_a_payloads = await self._fetch_track_a_leads(
+                            client,
+                            now=now,
+                            cap=track_a_cap,
+                            seen_urls=seen_urls,
+                            repo_cache=repo_cache,
+                            user_cache=user_cache,
+                            contacts_cache=contacts_cache,
+                        )
+                        payloads.extend(track_a_payloads)
+
             if advisory_payloads:
                 payloads.extend(advisory_payloads)
 
+        self._last_cursor_at = now
         return payloads
 
 

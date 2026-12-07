@@ -477,6 +477,17 @@ class Opportunity(Base):
         default=OpportunityStatus.NEW,
         server_default=text("'NEW'"),
     )
+    opportunity_type: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="job",
+        server_default=text("'job'"),
+        index=True,
+    )
+    signal_reason: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+    )
     dedup_key: Mapped[str | None] = mapped_column(
         String(255),
         unique=True,

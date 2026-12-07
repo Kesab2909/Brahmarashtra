@@ -5,6 +5,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Fragment, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Ban,
+  Building2,
   CalendarDays,
   ExternalLink,
   Eye,
@@ -20,9 +21,11 @@ import {
   ChannelBadge,
   ScoreBreakdownBar,
   SeverityBadge,
+  SignalReasonBadge,
   StateBadge,
   StatusBadge,
   TierBadge,
+  TrackBadge,
 } from "@/components/StatusBadges";
 import {
   ApiError,
@@ -36,8 +39,55 @@ import type {
   OpportunityListItem,
   OpportunityState,
   OpportunityStatus,
+  OpportunityTrack,
   PriorityTier,
+  TrackCounts,
 } from "@/lib/types";
+
+const TRACK_PILLS: Array<{
+  value: OpportunityTrack | "";
+  label: string;
+  countKey: keyof TrackCounts;
+  activeCls: string;
+  badgeCls: string;
+}> = [
+  {
+    value: "",
+    label: "All",
+    countKey: "all",
+    activeCls: "border-emerald-500/60 bg-emerald-500/15 text-emerald-200",
+    badgeCls: "bg-emerald-500/25 text-emerald-100",
+  },
+  {
+    value: "freelance",
+    label: "Freelance",
+    countKey: "freelance",
+    activeCls: "border-amber-500/60 bg-amber-500/15 text-amber-200",
+    badgeCls: "bg-amber-500/25 text-amber-100",
+  },
+  {
+    value: "job",
+    label: "Job",
+    countKey: "job",
+    activeCls: "border-sky-500/60 bg-sky-500/15 text-sky-200",
+    badgeCls: "bg-sky-500/25 text-sky-100",
+  },
+  {
+    value: "internship",
+    label: "Internship",
+    countKey: "internship",
+    activeCls: "border-violet-500/60 bg-violet-500/15 text-violet-200",
+    badgeCls: "bg-violet-500/25 text-violet-100",
+  },
+];
+
+function parseTrackParam(raw: string | null): OpportunityTrack | "" {
+  const norm = (raw ?? "").trim().toLowerCase();
+  if (norm === "freelance" || norm === "job" || norm === "internship") {
+    return norm;
+  }
+  return "";
+}
 
 const TIER_OPTIONS: Array<{ value: PriorityTier | ""; label: string }> = [
   { value: "", label: "All Tiers" },
@@ -187,11 +237,17 @@ function OpportunityFeedContent() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const initialTier = (searchParams.get("priority_tier") as PriorityTier | null) ?? "";
+  const initialTrack = parseTrackParam(
+    searchParams.get("track") ?? searchParams.get("opportunity_type"),
+  );
   const initialChannel = (searchParams.get("channel") ?? "").trim().toLowerCase();
+  const initialCompany = (searchParams.get("company") ?? "").trim();
   const initialSelectedId = searchParams.get("id");
 
   const { authVersion } = useOperatorAuth();
+  const [trackFilter, setTrackFilter] = useState<OpportunityTrack | "">(initialTrack);
   const [channelFilter, setChannelFilter] = useState<string>(initialChannel);
+  const [companyFilter, setCompanyFilter] = useState<string>(initialCompany);
   const [tierFilter, setTierFilter] = useState<PriorityTier | "">(initialTier);
   const [stateFilter, setStateFilter] = useState<OpportunityState | "">("");
   const [statusFilter, setStatusFilter] = useState<OpportunityStatus | "">("");
@@ -200,6 +256,12 @@ function OpportunityFeedContent() {
 
   const [items, setItems] = useState<OpportunityListItem[]>([]);
   const [total, setTotal] = useState(0);
+  const [trackCounts, setTrackCounts] = useState<TrackCounts>({
+    all: 0,
+    freelance: 0,
+    job: 0,
+    internship: 0,
+  });
   const [channelCounts, setChannelCounts] = useState<Record<string, number>>({});
   const [channelLabels, setChannelLabels] = useState<Record<string, string>>({});
   const [availableDates, setAvailableDates] = useState<string[]>([]);
@@ -215,26 +277,58 @@ function OpportunityFeedContent() {
   } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
-  // Sync active channel tab when URL query string changes (e.g. browser back/forward).
+  // Sync active track, channel, and company filters when URL query string changes.
   useEffect(() => {
+    const urlTrack = parseTrackParam(
+      searchParams.get("track") ?? searchParams.get("opportunity_type"),
+    );
     const urlChannel = (searchParams.get("channel") ?? "").trim().toLowerCase();
+    const urlCompany = (searchParams.get("company") ?? "").trim();
+    setTrackFilter(urlTrack);
     setChannelFilter(urlChannel);
+    setCompanyFilter(urlCompany);
   }, [searchParams]);
 
-  const handleSelectChannel = useCallback(
-    (slug: string) => {
-      const normalized = slug.trim().toLowerCase();
-      setChannelFilter(normalized);
+  const updateUrlParams = useCallback(
+    (updates: Record<string, string | null>) => {
       const nextParams = new URLSearchParams(searchParams.toString());
-      if (normalized) {
-        nextParams.set("channel", normalized);
-      } else {
-        nextParams.delete("channel");
+      nextParams.delete("opportunity_type");
+      for (const [key, value] of Object.entries(updates)) {
+        if (value && value.trim()) {
+          nextParams.set(key, value.trim());
+        } else {
+          nextParams.delete(key);
+        }
       }
       const nextQs = nextParams.toString();
       router.push(nextQs ? `${pathname}?${nextQs}` : pathname, { scroll: false });
     },
     [pathname, router, searchParams],
+  );
+
+  const handleSelectTrack = useCallback(
+    (track: OpportunityTrack | "") => {
+      setTrackFilter(track);
+      updateUrlParams({ track });
+    },
+    [updateUrlParams],
+  );
+
+  const handleSelectChannel = useCallback(
+    (slug: string) => {
+      const normalized = slug.trim().toLowerCase();
+      setChannelFilter(normalized);
+      updateUrlParams({ channel: normalized });
+    },
+    [updateUrlParams],
+  );
+
+  const handleCompanyChange = useCallback(
+    (value: string) => {
+      setCompanyFilter(value);
+      updateUrlParams({ company: value });
+    },
+    [updateUrlParams],
   );
 
   const loadFeed = useCallback(async () => {
@@ -246,7 +340,9 @@ function OpportunityFeedContent() {
         priority_tier: tierFilter,
         state: stateFilter,
         status: statusFilter,
+        opportunity_type: trackFilter,
         channel: channelFilter,
+        company: companyFilter,
         date_from: dateRange.date_from,
         date_to: dateRange.date_to,
         tz_offset_minutes: dateRange.tz_offset_minutes,
@@ -255,6 +351,14 @@ function OpportunityFeedContent() {
       });
       setItems(res.items);
       setTotal(res.total);
+      setTrackCounts(
+        res.track_counts ?? {
+          all: res.total,
+          freelance: 0,
+          job: 0,
+          internship: 0,
+        },
+      );
       setChannelCounts(res.channel_counts ?? {});
       setChannelLabels(res.channel_labels ?? {});
       setAvailableDates(res.available_dates ?? []);
@@ -265,7 +369,16 @@ function OpportunityFeedContent() {
     } finally {
       setLoading(false);
     }
-  }, [tierFilter, stateFilter, statusFilter, channelFilter, dayFilter, searchTerm]);
+  }, [
+    tierFilter,
+    stateFilter,
+    statusFilter,
+    trackFilter,
+    channelFilter,
+    companyFilter,
+    dayFilter,
+    searchTerm,
+  ]);
 
   useEffect(() => {
     void loadFeed();
@@ -338,6 +451,16 @@ function OpportunityFeedContent() {
     () => Object.values(channelCounts).reduce((sum, count) => sum + count, 0),
     [channelCounts],
   );
+
+  const knownCompanyNames = useMemo(() => {
+    const set = new Set<string>();
+    for (const opp of items) {
+      if (opp.company?.name) {
+        set.add(opp.company.name);
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [items]);
 
   const dayGroups: DayCohortGroup[] = useMemo(() => {
     const { today, yesterday } = getLocalDayKeys();
@@ -443,11 +566,47 @@ function OpportunityFeedContent() {
           </h1>
           <p className="mt-0.5 text-xs text-slate-400">
             {total} tracked opportunity record(s)
+            {trackFilter ? ` (${trackFilter})` : ""}
             {channelFilter
               ? ` in ${channelTabs.find((t) => t.slug === channelFilter)?.label ?? channelFilter}`
               : " across passive discovery channels"}
-            .
+            {companyFilter ? ` matching "${companyFilter}"` : ""}.
           </p>
+        </div>
+
+        {/* Track Filter Pill Bar */}
+        <div
+          role="tablist"
+          aria-label="Opportunity tracks"
+          className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900/70 p-1.5"
+        >
+          {TRACK_PILLS.map((pill) => {
+            const isActive = trackFilter === pill.value;
+            const count = trackCounts[pill.countKey] ?? 0;
+            return (
+              <button
+                key={pill.label}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => handleSelectTrack(pill.value)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  isActive
+                    ? pill.activeCls
+                    : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700 hover:text-slate-100"
+                }`}
+              >
+                <span>{pill.label}</span>
+                <span
+                  className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                    isActive ? pill.badgeCls : "bg-slate-800 text-slate-400"
+                  }`}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -513,7 +672,7 @@ function OpportunityFeedContent() {
       </div>
 
       {/* Filters Row */}
-      <div className="grid gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4 md:grid-cols-5">
+      <div className="grid gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4 md:grid-cols-6">
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
           <input
@@ -523,6 +682,24 @@ function OpportunityFeedContent() {
             placeholder="Search company or domain..."
             className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pl-9 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
           />
+        </div>
+
+        <div className="relative">
+          <Building2 className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
+          <input
+            type="text"
+            list="feed-company-options"
+            aria-label="Filter by company"
+            value={companyFilter}
+            onChange={(e) => handleCompanyChange(e.target.value)}
+            placeholder="Company filter (e.g. Google)..."
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pl-9 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+          />
+          <datalist id="feed-company-options">
+            {knownCompanyNames.map((name) => (
+              <option key={name} value={name} />
+            ))}
+          </datalist>
         </div>
 
         <select
@@ -635,22 +812,41 @@ function OpportunityFeedContent() {
                         ? null
                         : TIME_DISPLAY_FMT.format(discoveredDate);
 
+                      const isGithubHighIntent =
+                        opp.channel === "github" &&
+                        Boolean(
+                          opp.signal_reason &&
+                            /pain|hardening|bounty|hiring|security gap/i.test(opp.signal_reason),
+                        );
+
                       return (
                         <tr
                           key={opp.id}
-                          className="transition-colors hover:bg-slate-900/90"
+                          className={`transition-colors hover:bg-slate-900/90 ${
+                            isGithubHighIntent ? "bg-cyan-950/15" : ""
+                          }`}
                         >
                           <td className="px-4 py-3">
-                            <div className="font-semibold text-slate-100">
-                              {opp.company.name}
+                            <div className="flex flex-wrap items-center gap-2 font-semibold text-slate-100">
+                              <span>{opp.company.name}</span>
+                              {isGithubHighIntent && (
+                                <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-cyan-300">
+                                  High-Intent Lead
+                                </span>
+                              )}
                             </div>
                             <div className="font-mono text-[11px] text-slate-400">
                               {opp.company.canonical_domain}
                             </div>
                             <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                              <TrackBadge track={opp.opportunity_type} />
                               <ChannelBadge
                                 channel={opp.channel}
                                 label={opp.channel_label}
+                              />
+                              <SignalReasonBadge
+                                reason={opp.signal_reason}
+                                isGithubHighIntent={isGithubHighIntent}
                               />
                               <StateBadge state={opp.state} />
                             </div>
@@ -734,9 +930,14 @@ function OpportunityFeedContent() {
               ) : detail ? (
                 <>
                   <div className="flex flex-wrap items-center gap-2">
+                    <TrackBadge track={detail.opportunity_type} />
                     <ChannelBadge
                       channel={detail.channel}
                       label={detail.channel_label}
+                    />
+                    <SignalReasonBadge
+                      reason={detail.signal_reason}
+                      isGithubHighIntent={detail.channel === "github"}
                     />
                     <TierBadge tier={detail.priority_tier} />
                     <StateBadge state={detail.state} />

@@ -6,6 +6,7 @@ import type {
   OpportunityListResponse,
   OpportunityState,
   OpportunityStatus,
+  OpportunityTrack,
   OutreachMessageItem,
   OutreachQueueItem,
   OutreachSowResponse,
@@ -160,7 +161,9 @@ export interface OpportunityQueryParams {
   priority_tier?: PriorityTier | "";
   state?: OpportunityState | "";
   status?: OpportunityStatus | "";
+  opportunity_type?: OpportunityTrack | "";
   channel?: string;
+  company?: string;
   date_from?: string;
   date_to?: string;
   tz_offset_minutes?: number;
@@ -176,7 +179,9 @@ export async function fetchOpportunities(
   if (params.priority_tier) qs.set("priority_tier", params.priority_tier);
   if (params.state) qs.set("state", params.state);
   if (params.status) qs.set("status", params.status);
+  if (params.opportunity_type) qs.set("opportunity_type", params.opportunity_type);
   if (params.channel) qs.set("channel", params.channel);
+  if (params.company?.trim()) qs.set("company", params.company.trim());
   if (params.date_from) qs.set("date_from", params.date_from);
   if (params.date_to) qs.set("date_to", params.date_to);
   if (params.tz_offset_minutes !== undefined) {

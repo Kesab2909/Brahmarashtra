@@ -90,6 +90,7 @@ async def run_discovery(
     since = datetime.now(UTC) - timedelta(days=since_days)
     ingested_count = 0
     duplicate_count = 0
+    rejected_count = 0
     error_count = 0
     touched_opportunities: set[uuid.UUID] = set()
     default_remote_limit = 20
@@ -143,7 +144,9 @@ async def run_discovery(
                     print(f"[WARN] Failed ingesting {payload.external_id}: {exc}")
                     continue
 
-                if result.duplicate:
+                if result.rejected:
+                    rejected_count += 1
+                elif result.duplicate:
                     duplicate_count += 1
                 else:
                     ingested_count += 1
@@ -181,11 +184,12 @@ async def run_discovery(
 
     print(
         f"\nSummary: ingested={ingested_count}, duplicates={duplicate_count}, "
-        f"scored={len(touched_opportunities)}, errors={error_count}"
+        f"rejected={rejected_count}, scored={len(touched_opportunities)}, errors={error_count}"
     )
     return {
         "ingested": ingested_count,
         "duplicates": duplicate_count,
+        "rejected": rejected_count,
         "scored": len(touched_opportunities),
         "errors": error_count,
     }

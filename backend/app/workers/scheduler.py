@@ -108,11 +108,14 @@ async def execute_claimed_job(db: AsyncSession, job: JobQueue) -> dict[str, int]
 
     ingested = 0
     duplicates = 0
+    rejected = 0
     touched_opps: set[uuid.UUID] = set()
 
     for raw_payload in payloads:
         res = await ingest_payload(db, raw_payload)
-        if res.duplicate:
+        if res.rejected:
+            rejected += 1
+        elif res.duplicate:
             duplicates += 1
         else:
             ingested += 1
@@ -125,6 +128,7 @@ async def execute_claimed_job(db: AsyncSession, job: JobQueue) -> dict[str, int]
     return {
         "ingested": ingested,
         "duplicates": duplicates,
+        "rejected": rejected,
         "scored": len(touched_opps),
     }
 
@@ -214,7 +218,7 @@ async def enqueue_marketplace_imap_job(session_factory=AsyncSessionLocal) -> Non
     async with session_factory() as db:
         for raw_payload in payloads:
             res = await ingest_payload(db, raw_payload)
-            if not res.duplicate and res.opportunity_id is not None:
+            if not res.duplicate and not res.rejected and res.opportunity_id is not None:
                 touched_opps.add(res.opportunity_id)
         for opp_id in touched_opps:
             await score_opportunity(db, opp_id)

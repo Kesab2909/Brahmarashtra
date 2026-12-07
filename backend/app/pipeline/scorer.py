@@ -703,10 +703,30 @@ async def score_opportunity(
         pain_kws = {
             str(kw).upper()
             for ev in issue_evidences
-            for kw in (ev.structured_data.get("pain_keywords") or [])
+            for kw in (
+                (ev.structured_data.get("pain_keywords") or [])
+                + (ev.structured_data.get("matched_pain_signals") or [])
+            )
         }
         has_core_pain = bool(
-            pain_kws & {"AWS", "OIDC", "IAM", "GITHUB ACTIONS", "SOC 2", "PERMISSIONS"}
+            pain_kws
+            & {
+                "AWS",
+                "OIDC",
+                "IAM",
+                "GITHUB ACTIONS",
+                "GITHUB ACTIONS SECURITY",
+                "SOC 2",
+                "PERMISSIONS",
+                "AWS_ACCESS_KEY_ID",
+                "PITR",
+                "POINT-IN-TIME RECOVERY",
+                "RDS BACKUP",
+                "POSTGRES FAILOVER",
+                "DISASTER RECOVERY",
+                "TERRAFORM DRIFT",
+                "EKS SECURITY",
+            }
         )
         is_recent = any(
             isinstance(ev.structured_data.get("post_age_hours"), (int, float))
@@ -721,7 +741,16 @@ async def score_opportunity(
         issue_total = min(100.0, max(breakdown.total_score, issue_floor))
         issue_tier = classify_priority_tier(issue_total, is_disqualified=False)
         demo_mod = breakdown.recommended_demo_module
-        if pain_kws & {"AWS", "OIDC", "IAM", "CREDENTIALS"}:
+        proof_angles = {
+            str(ev.structured_data.get("proof_of_work_angle") or "")
+            for ev in issue_evidences
+        }
+        if "VaultSweep DR" in proof_angles:
+            demo_mod = "modules/vaultsweep-dr"
+        elif (
+            pain_kws & {"AWS", "OIDC", "IAM", "CREDENTIALS", "AWS_ACCESS_KEY_ID"}
+            or "AWS-CICD-Security-Baseline" in proof_angles
+        ):
             demo_mod = "modules/aws-oidc-federation"
         elif pain_kws & {"GITHUB ACTIONS", "PERMISSIONS", "ZIZMOR"}:
             demo_mod = ".github/workflows/hardened-deploy.yml"
