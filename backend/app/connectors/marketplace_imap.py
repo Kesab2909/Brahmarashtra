@@ -63,6 +63,7 @@ ALERT_DOMAIN_TAGS: dict[str, str] = {
     "infojobs.es": "infojobs",
     "addlance.com": "addlance",
     "freelance.nl": "freelance_nl",
+    "linkedin.com": "linkedin",
     "fiverr.com": "fiverr",
     "reddit.com": "f5bot_reddit",
     "news.ycombinator.com": "f5bot_hn",
@@ -97,6 +98,7 @@ BOARD_DISPLAY_NAMES: dict[str, str] = {
     "infojobs": "InfoJobs",
     "addlance": "AddLance",
     "freelance_nl": "freelance.nl",
+    "linkedin": "LinkedIn",
     "fiverr": "Fiverr",
 }
 
@@ -151,6 +153,19 @@ _TRACKING_PARAMS: frozenset[str] = frozenset(
         "gclid",
         "trk",
         "source",
+    }
+)
+_LINKEDIN_TRACKING_PARAMS: frozenset[str] = frozenset(
+    {
+        "trackingid",
+        "refid",
+        "midtoken",
+        "midsig",
+        "trkemail",
+        "eid",
+        "otptoken",
+        "lipi",
+        "originalsubdomain",
     }
 )
 _REDIRECT_QUERY_KEYS: frozenset[str] = frozenset(
@@ -250,6 +265,10 @@ _JOB_URL_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"https?://lobste\.rs/s/[^\s\"'<>)]+",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"https?://(?:[a-z0-9-]+\.)?linkedin\.com/(?:comm/)?jobs/view/[^\s\"'<>)]+",
+        re.IGNORECASE,
+    ),
 )
 
 _BUDGET_RE = re.compile(
@@ -259,16 +278,21 @@ _BUDGET_RE = re.compile(
     re.IGNORECASE,
 )
 _GENERIC_CTA_RE = re.compile(
-    r"^(view\s+job|apply\s+now|open\s+in\s+\w+|see\s+details|view\s+opportunity|"
+    r"^(view\s+job(?:\s+on\s+linkedin)?|apply(?:\s+now|\s+on\s+company\s+website)?|"
+    r"easy\s+apply|open\s+in\s+\w+|see\s+details|view\s+opportunity|"
     r"view\s+lead|read\s+more|click\s+here|activate\s+account|confirm\s+my\s+job\s+alerts|"
-    r"browse\s+startup\s+jobs)$",
+    r"browse\s+startup\s+jobs|see\s+(?:all|more)\s+jobs|view\s+all\s+jobs|"
+    r"manage\s+(?:job\s+)?alerts)$",
     re.IGNORECASE,
 )
 _BOILERPLATE_URL_RE = re.compile(
     r"(?:unsubscribe|opt[-_]?out|preferences|manage[-_]?alerts|privacy|terms|"
     r"help\.|support\.|mailto:|tel:|facebook\.com|instagram\.com|youtube\.com|"
-    r"twitter\.com/|x\.com/|pinterest\.|tiktok\.com/|threads\.net/|"
-    r"linkedin\.com/(?:company|in)/|/verify(?:email)?|/confirm(?:_email|ation)?|"
+    r"twitter\.com/|x\.com/|pinterest\.|tiktok\.com/|threads\.net/|licdn\.com/|"
+    r"(?:[a-z0-9-]+\.)?linkedin\.com/(?:company|in|school|feed|mynetwork|messaging|"
+    r"notifications|sales|talent|learning|legal|help|psettings|e/|comm/psettings|"
+    r"(?:comm/)?jobs/(?:search|alerts|collections))|"
+    r"/verify(?:email)?|/confirm(?:_email|ation)?|"
     r"/activate|/dash\b|/guides\b|/tiers\b|/pricing\b|/premium|/login\b|/signin\b|"
     r"/signup\b|/register\b|/account/|/settings\b|/billing\b|/otp\b|[?&]magic=|"
     r"\.(?:png|jpe?g|gif|svg|webp|css|ico)(?:$|\?))",
@@ -294,6 +318,38 @@ _F5BOT_HIT_LINE_RE = re.compile(
 )
 
 
+_LINKEDIN_PREAMBLE_RE = re.compile(
+    r"^(?:your\s+job\s+alert|new\s+jobs?\s+(?:for|in|match)|jobs?\s+matching|"
+    r"top\s+job\s+picks|daily\s+job\s+alert|\d+\s+new\s+jobs?\b|"
+    r"linkedin\s+corporation|you\s+are\s+receiving|view\s+job\s*:|apply\s*:)",
+    re.IGNORECASE,
+)
+_LINKEDIN_BADGE_RE = re.compile(
+    r"^(?:actively\s+recruiting|be\s+an\s+early\s+applicant|promoted|reposted|"
+    r"fast\s+growing|top\s+applicant|see\s+who\s+you\s+know|"
+    r"full-time|part-time|contract|temporary|internship|"
+    r"\d+\+?\s+(?:connections?|alumni|applicants?|employees?|followers?)\b|"
+    r"(?:posted|reposted)\s+\d+\s+\w+\s+ago|"
+    r"(?:£|\$|€)\s?\d[\d,.]*(?:k|m)?(?:/(?:yr|hr|month))?(?:\s*[-–—]\s*(?:£|\$|€)\s?\d[\d,.]*(?:k|m)?(?:/(?:yr|hr|month))?)?)$",
+    re.IGNORECASE,
+)
+_LINKEDIN_LOCATION_RE = re.compile(
+    r"^(?:remote|hybrid|on-?site|"
+    r"(?:united\s+states|united\s+kingdom|canada|germany|france|india|netherlands|"
+    r"spain|italy|australia|singapore|ireland|europe|emea|north\s+america)"
+    r"(?:\s*\((?:remote|hybrid|on-?site)\))?|"
+    r"[^,·|]+,\s*[A-Z]{2}(?:\s*\((?:remote|hybrid|on-?site)\))?|"
+    r"[^,·|]+,\s*(?:[^,·|]+,\s*)?(?:united\s+states|united\s+kingdom|canada|germany|france|india|netherlands|spain|italy|australia|singapore|ireland|switzerland|sweden|poland|brazil|japan|israel)"
+    r"(?:\s*\((?:remote|hybrid|on-?site)\))?|"
+    r"greater\s+.+\s+area|.+\s+metropolitan\s+area)$",
+    re.IGNORECASE,
+)
+_LINKEDIN_SUFFIX_WORKPLACE_RE = re.compile(
+    r"\s+\((?:remote|hybrid|on-?site)\)\s*$",
+    re.IGNORECASE,
+)
+
+
 class _HtmlLinkAndTextParser(HTMLParser):
     """Extract visible text lines, headings, and `(href, anchor_text)` pairs from HTML."""
 
@@ -302,10 +358,13 @@ class _HtmlLinkAndTextParser(HTMLParser):
         self._skip_depth = 0
         self._current_href: str | None = None
         self._current_link_text: list[str] = []
+        self._current_link_start_part: int = 0
+        self._last_link_end_part: int = 0
         self._current_heading_tag: str | None = None
         self._current_heading_text: list[str] = []
         self._text_parts: list[str] = []
         self.links: list[tuple[str, str]] = []
+        self.link_details: list[tuple[str, str, list[str], int, int]] = []
         self.headings: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -315,6 +374,8 @@ class _HtmlLinkAndTextParser(HTMLParser):
             return
         if tag_lower in {"br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4"}:
             self._text_parts.append("\n")
+            if self._current_href is not None:
+                self._current_link_text.append("\n")
         if tag_lower in {"title", "h1", "h2", "h3"}:
             self._current_heading_tag = tag_lower
             self._current_heading_text = []
@@ -323,6 +384,7 @@ class _HtmlLinkAndTextParser(HTMLParser):
             if "href" in attr_map:
                 self._current_href = attr_map["href"].strip()
                 self._current_link_text = []
+                self._current_link_start_part = len(self._text_parts)
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth > 0:
@@ -347,11 +409,46 @@ class _HtmlLinkAndTextParser(HTMLParser):
             self._current_heading_text = []
         if tag_lower in {"p", "div", "tr", "li", "h1", "h2", "h3", "h4"}:
             self._text_parts.append("\n")
+            if self._current_href is not None:
+                self._current_link_text.append("\n")
         if tag_lower == "a" and self._current_href is not None:
-            anchor_text = html_lib.unescape(" ".join("".join(self._current_link_text).split()))
+            raw_anchor = "".join(self._current_link_text)
+            anchor_lines = [
+                html_lib.unescape(" ".join(line.split()))
+                for line in raw_anchor.splitlines()
+            ]
+            anchor_lines = [line for line in anchor_lines if line]
+            anchor_text = " ".join(anchor_lines)
             self.links.append((self._current_href, anchor_text))
+            self.link_details.append(
+                (
+                    self._current_href,
+                    anchor_text,
+                    anchor_lines,
+                    self._current_link_start_part,
+                    self._last_link_end_part,
+                )
+            )
+            self._last_link_end_part = len(self._text_parts)
             self._current_href = None
             self._current_link_text = []
+
+    def context_lines_for_part(
+        self, part_idx: int, min_before_part: int = 0
+    ) -> tuple[list[str], list[str]]:
+        """Return `(lines_before, lines_from_and_after)` around a `_text_parts` index."""
+        before_raw = "".join(self._text_parts[min_before_part:part_idx])
+        after_raw = "".join(self._text_parts[part_idx:])
+        before_lines = [
+            html_lib.unescape(" ".join(line.split())) for line in before_raw.splitlines()
+        ]
+        after_lines = [
+            html_lib.unescape(" ".join(line.split())) for line in after_raw.splitlines()
+        ]
+        return (
+            [line for line in before_lines if line][-4:],
+            [line for line in after_lines if line][:6],
+        )
 
     def visible_text(self) -> str:
         raw = "".join(self._text_parts)
@@ -402,16 +499,21 @@ def _canonicalize_job_url(raw_url: str) -> str:
     """Unwrap tracking redirects and strip tracking query parameters."""
     unwrapped = _unwrap_redirect_url(raw_url)
     parsed = urlparse(unwrapped)
+    host_lower = parsed.netloc.lower()
+    is_linkedin = host_lower == "linkedin.com" or host_lower.endswith(".linkedin.com")
     kept_query = [
         (k, v)
         for k, v in parse_qsl(parsed.query, keep_blank_values=False)
         if k.lower() not in _TRACKING_PARAMS
+        and not (is_linkedin and k.lower() in _LINKEDIN_TRACKING_PARAMS)
     ]
     clean_path = parsed.path.rstrip("/") or "/"
+    if is_linkedin and clean_path.startswith("/comm/jobs/view/"):
+        clean_path = clean_path.removeprefix("/comm")
     return urlunparse(
         (
             parsed.scheme.lower() or "https",
-            parsed.netloc.lower(),
+            host_lower,
             clean_path,
             "",
             urlencode(kept_query),
@@ -558,7 +660,14 @@ def _clean_f5bot_or_digest_title(raw_line: str) -> str:
     return cleaned
 
 
-def _collect_item_context(lines: list[str], raw_url: str, canon_url: str) -> str:
+def _collect_item_context(
+    lines: list[str],
+    raw_url: str,
+    canon_url: str,
+    *,
+    anchor_title: str = "",
+    html_context_lines: list[str] | None = None,
+) -> str:
     """Gather surrounding lines around an item URL for scoped board/keyword/budget extraction."""
     target_path = urlparse(canon_url).path
     for idx, line in enumerate(lines):
@@ -568,7 +677,200 @@ def _collect_item_context(lines: list[str], raw_url: str, canon_url: str) -> str
             start = max(0, idx - 3)
             end = min(len(lines), idx + 3)
             return "\n".join(lines[start:end])
+    if html_context_lines:
+        return "\n".join(html_context_lines)
+    if anchor_title.strip():
+        needle = anchor_title.strip()
+        for idx, line in enumerate(lines):
+            if needle in line:
+                start = max(0, idx - 2)
+                end = min(len(lines), idx + 4)
+                return "\n".join(lines[start:end])
     return ""
+
+
+def _collect_plain_card_lines_before_url(
+    plain_lines: list[str],
+    raw_url: str,
+    canon_url: str,
+) -> list[str]:
+    """Collect up to 5 non-URL lines immediately preceding a job URL in plain-text emails."""
+    target_path = urlparse(canon_url).path
+    for idx, line in enumerate(plain_lines):
+        if (
+            raw_url in line
+            or canon_url in line
+            or (target_path and target_path != "/" and target_path in line)
+        ):
+            collected: list[str] = []
+            same_line_prefix = re.sub(r"https?://\S+", "", line).strip(" :-–—|")
+            if same_line_prefix and not _is_linkedin_noise_line(same_line_prefix):
+                collected.append(same_line_prefix)
+            for back_idx in range(idx - 1, max(-1, idx - 6), -1):
+                candidate = plain_lines[back_idx].strip()
+                if not candidate:
+                    continue
+                if "http://" in candidate.lower() or "https://" in candidate.lower():
+                    break
+                if re.match(r"^[-_=*]{3,}$", candidate):
+                    break
+                collected.append(candidate)
+            collected.reverse()
+            return collected
+    return []
+
+
+def _strip_list_prefix(line: str) -> str:
+    return re.sub(r"^(?:\d+[.)]\s*|[•*\-–—]\s+)", "", line.strip()).strip()
+
+
+def _is_linkedin_noise_line(line: str) -> bool:
+    cleaned = line.strip()
+    if not cleaned:
+        return True
+    lowered = cleaned.lower()
+    if "http://" in lowered or "https://" in lowered:
+        return True
+    if _GENERIC_CTA_RE.match(cleaned):
+        return True
+    if _LINKEDIN_PREAMBLE_RE.match(cleaned):
+        return True
+    if _LINKEDIN_BADGE_RE.match(cleaned):
+        return True
+    return False
+
+
+def _clean_linkedin_company_fragment(raw: str) -> str | None:
+    cleaned = _strip_list_prefix(raw)
+    if not cleaned:
+        return None
+    first_part = re.split(r"\s*[·|]\s*", cleaned, maxsplit=1)[0].strip()
+    first_part = _LINKEDIN_SUFFIX_WORKPLACE_RE.sub("", first_part).strip()
+    first_part = re.sub(
+        r"\s+[-–—]\s+(?:remote|hybrid|on-?site|united\s+states|united\s+kingdom|"
+        r"canada|germany|france|india|netherlands|spain|italy|australia|"
+        r"[^,]+,\s*[A-Z]{2})\s*$",
+        "",
+        first_part,
+        flags=re.IGNORECASE,
+    ).strip()
+    first_part = first_part.strip(" -–—·|,")
+    if len(first_part) < 2:
+        return None
+    if _is_linkedin_noise_line(first_part) or _LINKEDIN_LOCATION_RE.match(first_part):
+        return None
+    return first_part[:120]
+
+
+def _split_linkedin_title_and_company(raw_title: str) -> tuple[str, str | None]:
+    cleaned = _strip_list_prefix(raw_title)
+    if not cleaned:
+        return "", None
+    at_match = re.match(r"^(.{3,}?)\s+at\s+([A-Z0-9].{1,})$", cleaned)
+    if at_match:
+        left, right = at_match.group(1).strip(), at_match.group(2).strip()
+        company = _clean_linkedin_company_fragment(right)
+        if company:
+            return left[:180], company
+    sep_match = re.match(r"^(.{3,}?)\s+[-–—|]\s+(.{2,})$", cleaned)
+    if sep_match:
+        left, right = sep_match.group(1).strip(), sep_match.group(2).strip()
+        company = _clean_linkedin_company_fragment(right)
+        if company:
+            return left[:180], company
+    return cleaned[:180], None
+
+
+def _extract_linkedin_job_fields(
+    *,
+    anchor_title: str,
+    anchor_lines: list[str],
+    html_before: list[str],
+    html_after: list[str],
+    plain_before: list[str],
+    subject: str,
+) -> tuple[str, str | None]:
+    """Extract `(role_title, company_name)` cleanly from a LinkedIn job card."""
+    clean_anchor_lines = [
+        _strip_list_prefix(ln) for ln in anchor_lines if not _is_linkedin_noise_line(ln)
+    ]
+    clean_anchor_lines = [ln for ln in clean_anchor_lines if ln]
+
+    role_title: str | None = None
+    company_name: str | None = None
+
+    if len(clean_anchor_lines) >= 2:
+        role_title, inline_co = _split_linkedin_title_and_company(clean_anchor_lines[0])
+        company_name = inline_co or _clean_linkedin_company_fragment(clean_anchor_lines[1])
+    elif anchor_title.strip() and not _is_linkedin_noise_line(anchor_title):
+        role_title, company_name = _split_linkedin_title_and_company(anchor_title)
+
+    if role_title and not company_name:
+        for line in html_after:
+            stripped = _strip_list_prefix(line)
+            if not stripped or stripped == role_title or stripped in clean_anchor_lines:
+                continue
+            if _is_linkedin_noise_line(stripped):
+                continue
+            candidate_co = _clean_linkedin_company_fragment(stripped)
+            if candidate_co and candidate_co.lower() != role_title.lower():
+                company_name = candidate_co
+                break
+            if _LINKEDIN_LOCATION_RE.match(stripped):
+                break
+
+    if role_title and not company_name and plain_before:
+        clean_plain = [
+            _strip_list_prefix(ln) for ln in plain_before if not _is_linkedin_noise_line(ln)
+        ]
+        for idx, line in enumerate(clean_plain):
+            if role_title.lower() in line.lower() and idx + 1 < len(clean_plain):
+                candidate_co = _clean_linkedin_company_fragment(clean_plain[idx + 1])
+                if candidate_co:
+                    company_name = candidate_co
+                break
+
+    if not role_title:
+        scoped_html_before = html_before
+        for b_idx in range(len(html_before) - 1, -1, -1):
+            if _GENERIC_CTA_RE.match(html_before[b_idx].strip()):
+                scoped_html_before = html_before[b_idx + 1 :]
+                break
+        source_lines = plain_before or scoped_html_before
+        card_lines = [
+            _strip_list_prefix(ln) for ln in source_lines if not _is_linkedin_noise_line(ln)
+        ]
+        card_lines = [
+            ln for ln in card_lines if ln and not _LINKEDIN_LOCATION_RE.match(ln)
+        ]
+        if len(card_lines) > 2:
+            card_lines = card_lines[-2:]
+        if len(card_lines) >= 2:
+            role_title, inline_co = _split_linkedin_title_and_company(card_lines[0])
+            if inline_co:
+                company_name = inline_co
+            else:
+                for candidate in card_lines[1:]:
+                    co = _clean_linkedin_company_fragment(candidate)
+                    if co:
+                        company_name = co
+                        break
+        elif len(card_lines) == 1:
+            role_title, company_name = _split_linkedin_title_and_company(card_lines[0])
+
+    if not role_title:
+        cleaned_subj = re.sub(
+            r"^(?:new\s+job\s*[:\-–]\s*|job\s+alert\s*[:\-–]\s*|your\s+job\s+alert\s+for\s+)",
+            "",
+            subject,
+            flags=re.IGNORECASE,
+        ).strip()
+        if cleaned_subj and not _LINKEDIN_PREAMBLE_RE.match(cleaned_subj):
+            role_title, subj_co = _split_linkedin_title_and_company(cleaned_subj)
+            if not company_name and subj_co:
+                company_name = subj_co
+
+    return (role_title or "LinkedIn Job Opportunity")[:180], company_name
 
 
 def _infer_title_from_text(
@@ -649,20 +951,25 @@ def parse_marketplace_email(
     plain_text, html_text = _extract_bodies(msg)
 
     links_with_titles: list[tuple[str, str]] = []
+    html_link_details: list[tuple[str, str, list[str], int, int]] = []
+    html_parser: _HtmlLinkAndTextParser | None = None
     html_headings: list[str] = []
     combined_lines: list[str] = []
+    plain_lines: list[str] = []
 
     if html_text.strip():
         html_parser = _HtmlLinkAndTextParser()
         html_parser.feed(html_text)
         links_with_titles.extend(html_parser.links)
+        html_link_details.extend(html_parser.link_details)
         html_headings.extend(html_parser.headings)
         combined_lines.extend(html_parser.visible_text().splitlines())
 
     if plain_text.strip():
-        combined_lines.extend(
+        plain_lines = [
             html_lib.unescape(line.strip()) for line in plain_text.splitlines() if line.strip()
-        )
+        ]
+        combined_lines.extend(plain_lines)
 
     combined_text = "\n".join(combined_lines)
     sender_tag = _match_domain_tag(sender)
@@ -674,9 +981,11 @@ def parse_marketplace_email(
 
     # Map canonical URL -> (best_title, raw_original_url)
     discovered: dict[str, tuple[str, str]] = {}
+    # Map canonical URL -> (anchor_lines, html_before, html_after)
+    discovered_html_meta: dict[str, tuple[list[str], list[str], list[str]]] = {}
 
     # 1) Primary pass: collect known marketplace/job-board URLs (after redirect unwrapping).
-    for href, anchor_text in links_with_titles:
+    for idx, (href, anchor_text) in enumerate(links_with_titles):
         unwrapped = _unwrap_redirect_url(href)
         if _matches_known_job_url(unwrapped):
             canon = _canonicalize_job_url(unwrapped)
@@ -687,8 +996,17 @@ def parse_marketplace_email(
                 else anchor_text
             )
             prev_title, _ = discovered.get(canon, ("", href))
-            if canon not in discovered or (clean_anchor and len(clean_anchor) > len(prev_title)):
+            is_better = canon not in discovered or (
+                clean_anchor and len(clean_anchor) > len(prev_title)
+            )
+            if is_better:
                 discovered[canon] = (clean_anchor, href)
+                if html_parser is not None and idx < len(html_link_details):
+                    _, _, anchor_lines, part_idx, prev_end_part = html_link_details[idx]
+                    before_lines, after_lines = html_parser.context_lines_for_part(
+                        part_idx, min_before_part=prev_end_part
+                    )
+                    discovered_html_meta[canon] = (anchor_lines, before_lines, after_lines)
 
     for match in re.finditer(r"https?://[^\s\"'<>)]+", combined_text):
         raw_link = match.group(0).rstrip(".,);:")
@@ -703,8 +1021,8 @@ def parse_marketplace_email(
 
     # 2) Digest & HTML fallback pass: for multi-link Blogtrottr/F5Bot digests or unknown senders,
     # also capture usable outbound links so multi-item digests split cleanly.
-    if is_digest_email or not discovered:
-        for href, anchor_text in links_with_titles:
+    if (is_digest_email and sender_tag != "linkedin") or not discovered:
+        for idx, (href, anchor_text) in enumerate(links_with_titles):
             unwrapped = _unwrap_redirect_url(href)
             if not _is_usable_fallback_link(unwrapped, anchor_text):
                 continue
@@ -717,10 +1035,17 @@ def parse_marketplace_email(
                     else anchor_text
                 )
                 prev_title, _ = discovered.get(canon, ("", href))
-                if canon not in discovered or (
+                is_better = canon not in discovered or (
                     clean_anchor and len(clean_anchor) > len(prev_title)
-                ):
+                )
+                if is_better:
                     discovered[canon] = (clean_anchor, href)
+                    if html_parser is not None and idx < len(html_link_details):
+                        _, _, anchor_lines, part_idx, prev_end_part = html_link_details[idx]
+                        before_lines, after_lines = html_parser.context_lines_for_part(
+                            part_idx, min_before_part=prev_end_part
+                        )
+                        discovered_html_meta[canon] = (anchor_lines, before_lines, after_lines)
 
         if not discovered:
             for match in re.finditer(r"https?://[^\s\"'<>)]+", combined_text):
@@ -749,24 +1074,48 @@ def parse_marketplace_email(
     single_item = len(discovered) == 1
     payloads: list[RawSignalPayload] = []
     for job_url, (anchor_title, raw_original_url) in discovered.items():
+        anchor_lines, html_before, html_after = discovered_html_meta.get(
+            job_url, ([], [], [])
+        )
+        html_ctx_lines = [*html_before, *html_after]
         item_context = (
             combined_text
             if single_item
-            else _collect_item_context(combined_lines, raw_original_url, job_url)
+            else _collect_item_context(
+                combined_lines,
+                raw_original_url,
+                job_url,
+                anchor_title=anchor_title,
+                html_context_lines=html_ctx_lines,
+            )
         )
         platform = _detect_platform(job_url, sender, subject, item_context=item_context)
         board_name = BOARD_DISPLAY_NAMES.get(platform, platform.replace("_", " ").title())
-        job_title = (
-            _clean_f5bot_or_digest_title(anchor_title)[:180]
-            if len(anchor_title.strip()) >= 8
-            else _infer_title_from_text(
-                combined_lines,
-                job_url,
-                subject,
-                headings=html_headings if single_item else None,
-                raw_url=raw_original_url,
+        extracted_company: str | None = None
+        if platform == "linkedin":
+            plain_before = _collect_plain_card_lines_before_url(
+                plain_lines, raw_original_url, job_url
             )
-        )
+            job_title, extracted_company = _extract_linkedin_job_fields(
+                anchor_title=anchor_title,
+                anchor_lines=anchor_lines,
+                html_before=html_before,
+                html_after=html_after,
+                plain_before=plain_before,
+                subject=subject,
+            )
+        else:
+            job_title = (
+                _clean_f5bot_or_digest_title(anchor_title)[:180]
+                if len(anchor_title.strip()) >= 8
+                else _infer_title_from_text(
+                    combined_lines,
+                    job_url,
+                    subject,
+                    headings=html_headings if single_item else None,
+                    raw_url=raw_original_url,
+                )
+            )
         scope_text = f"{job_title}\n{item_context}"
         if single_item or sender_tag == "f5bot":
             scope_text = f"{subject}\n{scope_text}"
@@ -782,6 +1131,8 @@ def parse_marketplace_email(
         if is_sniper:
             excerpt_parts[0] = f"[{platform.upper()} | {sniper_tier}]"
         excerpt_parts[0] = f"{excerpt_parts[0]} {job_title}"
+        if extracted_company:
+            excerpt_parts.append(f"Company: {extracted_company}")
         if budget_hint:
             excerpt_parts.append(f"Budget: {budget_hint}")
         if keywords:
@@ -789,33 +1140,37 @@ def parse_marketplace_email(
         excerpt = " | ".join(excerpt_parts)
 
         sender_domain = _extract_sender_domain(sender)
+        structured_payload: dict[str, object] = {
+            "platform": platform,
+            "channel": platform,
+            "board_name": board_name,
+            "via_sender": sender_tag,
+            "sender_domain": sender_domain,
+            "speed_priority": sniper_tier,
+            "sniper_tier": sniper_tier,
+            "job_title": job_title,
+            "job_url": job_url,
+            "budget_hint": budget_hint,
+            "keywords": keywords,
+            "posted_at": posted_at.isoformat(),
+            "post_age_hours": post_age_hours,
+            "message_id": message_id,
+            "has_marketplace_reply_channel": True,
+        }
+        if extracted_company:
+            structured_payload["company_name"] = extracted_company
+
         payloads.append(
             RawSignalPayload(
                 source_name="marketplace_imap",
                 external_id=ext_id,
                 source_url=job_url,
-                company_name=f"{board_name} Lead ({short_id})",
+                company_name=extracted_company or f"{board_name} Lead ({short_id})",
                 signal_type="marketplace_job_post",
                 signal_category=SignalCategory.ACTIVE_SEEKER,
                 evidence_scope=EvidenceScope.MARKETPLACE_POST,
                 raw_excerpt=excerpt,
-                structured_data={
-                    "platform": platform,
-                    "channel": platform,
-                    "board_name": board_name,
-                    "via_sender": sender_tag,
-                    "sender_domain": sender_domain,
-                    "speed_priority": sniper_tier,
-                    "sniper_tier": sniper_tier,
-                    "job_title": job_title,
-                    "job_url": job_url,
-                    "budget_hint": budget_hint,
-                    "keywords": keywords,
-                    "posted_at": posted_at.isoformat(),
-                    "post_age_hours": post_age_hours,
-                    "message_id": message_id,
-                    "has_marketplace_reply_channel": True,
-                },
+                structured_data=structured_payload,
                 captured_at=posted_at,
             )
         )

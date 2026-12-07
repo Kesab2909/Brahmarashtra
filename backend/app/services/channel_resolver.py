@@ -24,6 +24,7 @@ CANONICAL_CHANNEL_ORDER: tuple[str, ...] = (
     "infojobs",
     "addlance",
     "freelance_nl",
+    "linkedin",
     "boutique",
 )
 
@@ -43,6 +44,7 @@ KNOWN_CHANNEL_LABELS: dict[str, str] = {
     "infojobs": "InfoJobs",
     "addlance": "AddLance",
     "freelance_nl": "freelance.nl",
+    "linkedin": "LinkedIn",
     "boutique": "Boutique",
     "crt_trust": "CRT Trust",
     "hiring_ats": "Hiring ATS",
@@ -110,6 +112,9 @@ _SOURCE_ALIASES: dict[str, str] = {
     "addlance_com": "addlance",
     "freelance_nl": "freelance_nl",
     "freelancenl": "freelance_nl",
+    "linkedin": "linkedin",
+    "linkedin_com": "linkedin",
+    "linkedin_jobs": "linkedin",
     "boutique": "boutique",
     "partner_dir": "boutique",
     "partner": "boutique",
@@ -164,6 +169,7 @@ _DOMAIN_URL_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("infojobs", ("infojobs.net", "infojobs.it", "infojobs.es", "infojobs")),
     ("addlance", ("addlance.com", "addlance")),
     ("freelance_nl", ("freelance.nl", "freelance-nl", "freelance_nl")),
+    ("linkedin", ("linkedin.com", "linkedin")),
 )
 
 _NON_ALNUM_SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -210,6 +216,7 @@ def normalize_channel_slug(raw: str) -> str:
         "codeur",
         "infojobs",
         "addlance",
+        "linkedin",
     ):
         if target in cleaned:
             return target

@@ -95,6 +95,7 @@ const FALLBACK_CHANNEL_LABELS: Record<string, string> = {
   infojobs: "InfoJobs",
   addlance: "AddLance",
   freelance_nl: "freelance.nl",
+  linkedin: "LinkedIn",
   boutique: "Boutique",
 };
 

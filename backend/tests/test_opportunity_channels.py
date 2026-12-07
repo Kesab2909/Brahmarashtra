@@ -394,6 +394,7 @@ def test_get_configured_channel_labels_covers_all_registries_and_db_rows() -> No
         ("infojobs", "InfoJobs"),
         ("addlance", "AddLance"),
         ("freelance_nl", "freelance.nl"),
+        ("linkedin", "LinkedIn"),
         ("ashby", "Ashby"),
         ("greenhouse", "Greenhouse"),
         ("lever", "Lever"),
@@ -636,6 +637,7 @@ async def test_opportunities_endpoint_returns_channels_dates_and_counts() -> Non
                 "infojobs",
                 "addlance",
                 "freelance_nl",
+                "linkedin",
                 "ashby",
                 "greenhouse",
                 "lever",
@@ -863,6 +865,283 @@ async def test_opportunities_endpoint_supports_all_5_european_channels() -> None
                 assert body["total"] == 1
                 assert body["items"][0]["channel"] == slug
                 assert body["items"][0]["channel_label"] == label
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_linkedin_channel_normalization_and_derivation() -> None:
+    """Verify linkedin.com, LinkedIn alert senders, and slugs normalize to linkedin / LinkedIn."""
+    for raw in (
+        "linkedin",
+        "linkedin.com",
+        "jobalerts-noreply@linkedin.com",
+        "jobs-listings@linkedin.com",
+    ):
+        assert normalize_channel(raw) == ("linkedin", "LinkedIn")
+
+    assert (
+        derive_opportunity_channel(
+            signals_meta=[
+                _meta(
+                    signal_source_name="marketplace_imap",
+                    source_url="https://www.linkedin.com/jobs/view/4012345678",
+                )
+            ],
+            canonical_domain="acme.io",
+            tech_stack=None,
+            state=OpportunityState.ACTIVE_SEEKER,
+            fit_score=70.0,
+            tech_score=20.0,
+            channel_code="MARKETPLACE",
+        )
+        == ("linkedin", "LinkedIn")
+    )
+    assert (
+        derive_opportunity_channel(
+            signals_meta=[
+                _meta(
+                    signal_source_name="marketplace_imap",
+                    structured_data={"sender_domain": "linkedin.com"},
+                )
+            ],
+            canonical_domain="unverified:linkedin-lead-1",
+            tech_stack=None,
+            state=OpportunityState.ACTIVE_SEEKER,
+            fit_score=70.0,
+            tech_score=20.0,
+            channel_code="MARKETPLACE",
+        )
+        == ("linkedin", "LinkedIn")
+    )
+    assert is_aggregator_domain("linkedin.com") is True
+
+
+def test_linkedin_multipart_and_plain_job_alert_emails_parse_cleanly() -> None:
+    """Verify LinkedIn multipart and plain digests split jobs, titles, and companies."""
+    now = datetime(2026, 12, 5, 9, 30, 0, tzinfo=UTC)
+
+    # 1) Multipart digest from jobalerts-noreply@linkedin.com with boilerplate links
+    multipart_msg = EmailMessage()
+    multipart_msg["Subject"] = "Daily job alert: DevSecOps Engineer"
+    multipart_msg["From"] = "LinkedIn Job Alerts <jobalerts-noreply@linkedin.com>"
+    multipart_msg["Date"] = "Sat, 05 Dec 2026 09:20:00 +0000"
+    multipart_msg["Message-ID"] = "<li-multipart-1@linkedin.com>"
+    multipart_msg.set_content(
+        "Your job alert for DevSecOps Engineer\n"
+        "2 new jobs match your preferences.\n\n"
+        "Senior DevSecOps Engineer\n"
+        "Acme Cloud\n"
+        "San Francisco, CA (Remote)\n"
+        "View job: https://www.linkedin.com/comm/jobs/view/4012345678/?trackingId=abc123&midToken=tok1&trk=eml\n\n"
+        "Cloud Security Architect\n"
+        "Bastion Systems · New York, NY (Hybrid)\n"
+        "View job: https://www.linkedin.com/comm/jobs/view/4098765432/?trackingId=def456&refId=ref2\n\n"
+        "See all jobs: https://www.linkedin.com/comm/jobs/search?keywords=DevSecOps\n"
+    )
+    multipart_msg.add_alternative(
+        """
+        <html><body>
+          <h2>Your job alert for DevSecOps Engineer</h2>
+          <table>
+            <tr>
+              <td>
+                <a href="https://www.linkedin.com/comm/jobs/view/4012345678/?trackingId=abc123&amp;midToken=tok1&amp;trk=eml">
+                  Senior DevSecOps Engineer
+                </a>
+                <div>Acme Cloud</div>
+                <div>San Francisco, CA (Remote)</div>
+                <a href="https://www.linkedin.com/comm/jobs/view/4012345678/?trackingId=abc123&amp;midToken=tok1&amp;trk=eml">
+                  Apply
+                </a>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <a href="https://www.linkedin.com/comm/jobs/view/4098765432/?trackingId=def456&amp;refId=ref2">
+                  Cloud Security Architect
+                </a>
+                <div>Bastion Systems · New York, NY (Hybrid)</div>
+                <div>Actively recruiting</div>
+              </td>
+            </tr>
+          </table>
+          <a href="https://www.linkedin.com/company/acme-cloud">Acme Cloud on LinkedIn</a>
+          <a href="https://www.linkedin.com/comm/jobs/search?keywords=DevSecOps">See all jobs</a>
+          <a href="https://www.linkedin.com/comm/psettings/email-frequency">Manage alerts</a>
+        </body></html>
+        """,
+        subtype="html",
+    )
+
+    multi_payloads = parse_marketplace_email(multipart_msg.as_bytes(), default_captured_at=now)
+    assert len(multi_payloads) == 2
+    by_url = {str(p.source_url): p for p in multi_payloads}
+    assert set(by_url.keys()) == {
+        "https://www.linkedin.com/jobs/view/4012345678",
+        "https://www.linkedin.com/jobs/view/4098765432",
+    }
+
+    p1 = by_url["https://www.linkedin.com/jobs/view/4012345678"]
+    assert p1.source_name == "marketplace_imap"
+    assert p1.company_name == "Acme Cloud"
+    assert p1.structured_data["platform"] == "linkedin"
+    assert p1.structured_data["channel"] == "linkedin"
+    assert p1.structured_data["board_name"] == "LinkedIn"
+    assert p1.structured_data["job_title"] == "Senior DevSecOps Engineer"
+    assert p1.structured_data["company_name"] == "Acme Cloud"
+    assert p1.signal_category == SignalCategory.ACTIVE_SEEKER
+
+    p2 = by_url["https://www.linkedin.com/jobs/view/4098765432"]
+    assert p2.company_name == "Bastion Systems"
+    assert p2.structured_data["platform"] == "linkedin"
+    assert p2.structured_data["job_title"] == "Cloud Security Architect"
+    assert p2.structured_data["company_name"] == "Bastion Systems"
+
+    # 2) Plain-text digest from jobs-listings@linkedin.com
+    plain_msg = EmailMessage()
+    plain_msg["Subject"] = "2 new jobs for Platform Security"
+    plain_msg["From"] = "LinkedIn <jobs-listings@linkedin.com>"
+    plain_msg["Date"] = "Sat, 05 Dec 2026 09:25:00 +0000"
+    plain_msg["Message-ID"] = "<li-plain-2@linkedin.com>"
+    plain_msg.set_content(
+        "Your job alert for Platform Security\n\n"
+        "1. Staff AWS Security Engineer at ShieldOps\n"
+        "United States (Remote)\n"
+        "https://www.linkedin.com/jobs/view/5011122233?trk=eml-digest\n\n"
+        "2. GitHub Actions Hardening Lead\n"
+        "Vanguard Labs\n"
+        "Austin, TX (Hybrid)\n"
+        "View job: https://www.linkedin.com/jobs/view/5044455566\n"
+    )
+
+    plain_payloads = parse_marketplace_email(plain_msg.as_bytes(), default_captured_at=now)
+    assert len(plain_payloads) == 2
+    plain_by_url = {str(p.source_url): p for p in plain_payloads}
+    assert set(plain_by_url.keys()) == {
+        "https://www.linkedin.com/jobs/view/5011122233",
+        "https://www.linkedin.com/jobs/view/5044455566",
+    }
+    assert plain_by_url["https://www.linkedin.com/jobs/view/5011122233"].company_name == "ShieldOps"
+    assert (
+        plain_by_url["https://www.linkedin.com/jobs/view/5011122233"].structured_data["job_title"]
+        == "Staff AWS Security Engineer"
+    )
+    assert (
+        plain_by_url["https://www.linkedin.com/jobs/view/5044455566"].company_name
+        == "Vanguard Labs"
+    )
+    assert (
+        plain_by_url["https://www.linkedin.com/jobs/view/5044455566"].structured_data["job_title"]
+        == "GitHub Actions Hardening Lead"
+    )
+
+    # 3) HTML-only digest with CTA-only anchor ("View job") and multiline card anchor
+    html_only_msg = EmailMessage()
+    html_only_msg["Subject"] = "New jobs matching Terraform Security"
+    html_only_msg["From"] = "LinkedIn Job Alerts <jobalerts-noreply@linkedin.com>"
+    html_only_msg["Date"] = "Sat, 05 Dec 2026 09:28:00 +0000"
+    html_only_msg["Message-ID"] = "<li-html-3@linkedin.com>"
+    html_only_msg.add_alternative(
+        """
+        <html><body>
+          <table>
+            <tr><td>
+              <a href="https://www.linkedin.com/comm/jobs/view/6011111111?lipi=urn%3Ali">
+                <div>Principal Terraform Security Engineer</div>
+                <div>Nimbus Corp · Remote</div>
+              </a>
+            </td></tr>
+            <tr><td>
+              <h3>Cloud IAM Specialist</h3>
+              <p>Aegis Cyber · London, England, United Kingdom</p>
+              <a href="https://www.linkedin.com/comm/jobs/view/6022222222">View job</a>
+            </td></tr>
+          </table>
+        </body></html>
+        """,
+        subtype="html",
+    )
+
+    html_payloads = parse_marketplace_email(html_only_msg.as_bytes(), default_captured_at=now)
+    assert len(html_payloads) == 2
+    html_by_url = {str(p.source_url): p for p in html_payloads}
+    assert (
+        html_by_url["https://www.linkedin.com/jobs/view/6011111111"].company_name
+        == "Nimbus Corp"
+    )
+    assert (
+        html_by_url["https://www.linkedin.com/jobs/view/6011111111"].structured_data["job_title"]
+        == "Principal Terraform Security Engineer"
+    )
+    assert (
+        html_by_url["https://www.linkedin.com/jobs/view/6022222222"].company_name
+        == "Aegis Cyber"
+    )
+    assert (
+        html_by_url["https://www.linkedin.com/jobs/view/6022222222"].structured_data["job_title"]
+        == "Cloud IAM Specialist"
+    )
+
+
+@pytest.mark.asyncio
+async def test_opportunities_endpoint_filters_linkedin_channel() -> None:
+    """Verify /opportunities & /channels expose and filter the LinkedIn channel."""
+    now = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    comp_id = uuid.uuid4()
+    opp_id = uuid.uuid4()
+    sig_id = uuid.uuid4()
+    comp = Company(
+        id=comp_id,
+        canonical_domain="unverified:acme-cloud",
+        name="Acme Cloud",
+        tech_stack={},
+        is_disqualified=False,
+    )
+    opp = Opportunity(
+        id=opp_id,
+        company_id=comp_id,
+        state=OpportunityState.ACTIVE_SEEKER,
+        priority_tier=PriorityTier.A,
+        total_score=86.0,
+        status=OpportunityStatus.SCORED,
+        created_at=now,
+        updated_at=now,
+    )
+    sig = Signal(
+        id=sig_id,
+        opportunity_id=opp_id,
+        company_id=comp_id,
+        signal_type="marketplace_job_post",
+        signal_category=SignalCategory.ACTIVE_SEEKER,
+        detected_at=now,
+    )
+    ev: _EvRow = (
+        sig_id,
+        comp_id,
+        "https://www.linkedin.com/jobs/view/4012345678",
+        {"platform": "linkedin", "channel": "linkedin"},
+        "marketplace_imap",
+    )
+    fake_db = _FakeAsyncSession([(opp, comp, "MARKETPLACE")], [(sig, "marketplace_imap")], [ev])
+
+    async def _override_get_db() -> AsyncGenerator[_FakeAsyncSession, None]:
+        yield fake_db
+
+    app.dependency_overrides[get_db] = _override_get_db
+    headers = {"X-Operator-Token": settings.OPERATOR_SECRET_KEY}
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            ch_res = await client.get("/api/v1/opportunities/channels", headers=headers)
+            assert ch_res.status_code == 200
+            assert ch_res.json()["channel_counts"]["linkedin"] == 1
+
+            res = await client.get("/api/v1/opportunities?channel=linkedin", headers=headers)
+            assert res.status_code == 200
+            body = res.json()
+            assert body["total"] == 1
+            assert body["items"][0]["channel"] == "linkedin"
+            assert body["items"][0]["channel_label"] == "LinkedIn"
     finally:
         app.dependency_overrides.clear()
 

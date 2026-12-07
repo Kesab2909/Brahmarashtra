@@ -146,6 +146,7 @@ SOURCES_SEED: list[dict[str, Any]] = [
                 "infojobs",
                 "addlance",
                 "freelance_nl",
+                "linkedin",
             ],
             "poll_interval_minutes": 15,
         },

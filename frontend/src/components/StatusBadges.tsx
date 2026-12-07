@@ -114,6 +114,7 @@ const CHANNEL_BADGE_STYLES: Record<string, string> = {
   infojobs: "border-sky-400/40 bg-sky-500/15 text-sky-200",
   addlance: "border-emerald-400/40 bg-emerald-500/15 text-emerald-200",
   freelance_nl: "border-orange-400/40 bg-orange-500/15 text-orange-200",
+  linkedin: "border-blue-400/40 bg-blue-500/15 text-blue-200",
   boutique: "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300",
   crt_trust: "border-blue-500/40 bg-blue-500/15 text-blue-300",
   hiring_ats: "border-lime-500/40 bg-lime-500/15 text-lime-300",
