@@ -208,3 +208,139 @@ async def test_run_discovery_endpoint_requires_auth_and_queues_jobs(
         assert res.status_code == 200
         assert res.json()["status"] == "queued"
         assert called["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_ingest_payload_bypasses_noise_gate_for_direct_buyer_channels(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify StackOverflow, Funding Intel (no domain_hint), and Freelancer bypass noise gate."""
+    import logging
+
+    from app.connectors.base import RawSignalPayload
+    from app.pipeline.ingestion_service import ingest_payload
+
+    now = datetime.now(UTC)
+
+    class _FakeIngestScalarResult:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = items
+
+        def all(self) -> list[Any]:
+            return self._items
+
+    class _FakeIngestDb:
+        def __init__(self) -> None:
+            self.added: list[Any] = []
+
+        async def scalar(self, stmt: Any) -> Any:
+            _ = stmt
+            return None
+
+        async def scalars(self, stmt: Any) -> _FakeIngestScalarResult:
+            _ = stmt
+            return _FakeIngestScalarResult([])
+
+        def add(self, obj: Any) -> None:
+            if getattr(obj, "id", None) is None:
+                obj.id = uuid.uuid4()
+            self.added.append(obj)
+
+        async def flush(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+    # 1. Stack Overflow OIDC lead (even with "How to" in title) -> accepted
+    so_payload = RawSignalPayload(
+        source_name="stackoverflow",
+        external_id="stackoverflow:9991",
+        source_url="https://stackoverflow.com/questions/9991",
+        company_name="StackOverflow Error Lead (9991)",
+        domain_hint=None,
+        signal_type="qa_error_pain",
+        signal_category=SignalCategory.ACTIVE_DEMAND,
+        evidence_scope=EvidenceScope.PUBLIC_FORUM_POST,
+        raw_excerpt="[STACKOVERFLOW] How to fix AssumeRoleWithWebIdentity OIDC error",
+        structured_data={
+            "platform": "stackoverflow",
+            "channel": "stackoverflow",
+            "opportunity_type": "freelance",
+            "job_title": "How to fix AssumeRoleWithWebIdentity OIDC error",
+        },
+        captured_at=now,
+    )
+    so_res = await ingest_payload(_FakeIngestDb(), so_payload)  # type: ignore[arg-type]
+    assert so_res.rejected is False
+    assert so_res.opportunity_type == "freelance"
+
+    # 2. Funding Intel lead without domain_hint -> accepted
+    fund_payload = RawSignalPayload(
+        source_name="funding_intel",
+        external_id="funding_tc:123",
+        source_url="https://techcrunch.com/2026/12/08/startup-seed",
+        company_name="SeedStartup",
+        domain_hint=None,
+        signal_type="recent_funding_cloud_trigger",
+        signal_category=SignalCategory.ACTIVE_DEMAND,
+        evidence_scope=EvidenceScope.PUBLIC_FORUM_POST,
+        raw_excerpt="[FUNDING SEED] SeedStartup raises $5M Seed round",
+        structured_data={
+            "platform": "funding_intel",
+            "channel": "funding_intel",
+            "opportunity_type": "freelance",
+            "job_title": "SeedStartup raises $5M Seed round",
+        },
+        captured_at=now,
+    )
+    fund_res = await ingest_payload(_FakeIngestDb(), fund_payload)  # type: ignore[arg-type]
+    assert fund_res.rejected is False
+    assert fund_res.opportunity_type == "freelance"
+
+    # 3. Freelancer.com lead -> accepted
+    fl_payload = RawSignalPayload(
+        source_name="freelancer",
+        external_id="freelancer:555",
+        source_url="https://www.freelancer.com/projects/555",
+        company_name="Freelancer Client (555)",
+        domain_hint=None,
+        signal_type="freelance_marketplace_lead",
+        signal_category=SignalCategory.ACTIVE_DEMAND,
+        evidence_scope=EvidenceScope.MARKETPLACE_LISTING,
+        raw_excerpt="[FREELANCER] Need CI/CD pipeline setup",
+        structured_data={
+            "platform": "freelancer",
+            "channel": "freelancer",
+            "opportunity_type": "freelance",
+            "job_title": "Need CI/CD pipeline setup",
+        },
+        captured_at=now,
+    )
+    fl_res = await ingest_payload(_FakeIngestDb(), fl_payload)  # type: ignore[arg-type]
+    assert fl_res.rejected is False
+    assert fl_res.opportunity_type == "freelance"
+
+    # 4. Non-direct-buyer editorial noise -> rejected and logged with source_name/signal_type/reason
+    noise_payload = RawSignalPayload(
+        source_name="marketplace_imap",
+        external_id="f5bot:noise:1",
+        source_url="https://news.ycombinator.com/item?id=1",
+        company_name="Keynote Recap",
+        signal_type="marketplace_job_post",
+        signal_category=SignalCategory.ACTIVE_SEEKER,
+        evidence_scope=EvidenceScope.PUBLIC_FORUM_POST,
+        raw_excerpt="[F5BOT] AWS re:Invent 2026: The 10 Biggest Announcements",
+        structured_data={"platform": "f5bot_hn"},
+        captured_at=now,
+    )
+    with caplog.at_level(logging.INFO):
+        noise_res = await ingest_payload(_FakeIngestDb(), noise_payload)  # type: ignore[arg-type]
+    assert noise_res.rejected is True
+    assert any(
+        "noise_gate_rejected" in rec.message
+        and "source_name=marketplace_imap" in rec.message
+        and "signal_type=marketplace_job_post" in rec.message
+        and "reason=editorial_or_tutorial_noise" in rec.message
+        for rec in caplog.records
+    )

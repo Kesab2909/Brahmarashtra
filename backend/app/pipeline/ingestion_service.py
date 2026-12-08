@@ -36,9 +36,33 @@ from app.db.models import (
 )
 from app.pipeline.entity_resolver import resolve_company
 from app.pipeline.scorer import score_opportunity
-from app.services.intent_filter import classify_payload
+from app.services.intent_filter import IntentClassification, classify_payload
 
 logger = logging.getLogger(__name__)
+
+_DIRECT_BUYER_NOISE_BYPASS_CHANNELS: frozenset[str] = frozenset(
+    {
+        "freelancer",
+        "upwork",
+        "peopleperhour",
+        "contra",
+        "fiverr",
+        "bark",
+        "clutch",
+        "codeur",
+        "github",
+        "github_intel",
+        "stackoverflow",
+        "serverfault",
+        "funding_intel",
+        "trust_center",
+        "vanta",
+        "drata",
+        "sprinto",
+        "crt_trust",
+        "compliance_partners",
+    }
+)
 
 _CHANNEL_TYPE_TO_CODE: dict[ChannelType, str] = {
     ChannelType.MARKETPLACE: "MARKETPLACE",
@@ -348,13 +372,52 @@ async def ingest_payload(
     """Ingest a RawSignalPayload after strict noise-gate, SHA-256 dedup, and provenance."""
     content_hash = compute_content_hash(str(payload.source_url), payload.raw_excerpt)
 
+    sdata = payload.structured_data if isinstance(payload.structured_data, dict) else {}
+    src_lower = (payload.source_name or "").strip().lower()
+    chan_lower = str(sdata.get("channel") or sdata.get("platform") or "").strip().lower()
+    is_direct_buyer_bypass = (
+        src_lower in _DIRECT_BUYER_NOISE_BYPASS_CHANNELS
+        or chan_lower in _DIRECT_BUYER_NOISE_BYPASS_CHANNELS
+        or payload.signal_type == "vciso_contractor_role"
+        or payload.evidence_scope == EvidenceScope.PARTNER_DIRECTORY
+    )
+
     classification = classify_payload(payload)
+    if (
+        classification.is_rejected
+        and is_direct_buyer_bypass
+        and classification.reject_reason != "raw_workflow_blob_noise"
+    ):
+        fallback_track = str(sdata.get("opportunity_type") or "").strip()
+        if not fallback_track:
+            if payload.evidence_scope == EvidenceScope.PARTNER_DIRECTORY:
+                fallback_track = "PARTNER_DIRECTORY"
+            elif payload.evidence_scope == EvidenceScope.JOB_POST:
+                fallback_track = "job"
+            else:
+                fallback_track = "freelance"
+        classification = IntentClassification(
+            track=fallback_track,
+            is_rejected=False,
+            signal_reason=str(
+                sdata.get("signal_reason") or payload.signal_type or "Direct Buyer Signal"
+            ),
+            matched_stack=classification.matched_stack,
+            proof_angle=classification.proof_angle,
+        )
+
     if classification.is_rejected:
         logger.info(
-            "noise_gate_rejected",
+            "noise_gate_rejected source_name=%s external_id=%s signal_type=%s reason=%s",
+            payload.source_name,
+            payload.external_id,
+            payload.signal_type,
+            classification.reject_reason,
             extra={
                 "source_name": payload.source_name,
                 "external_id": payload.external_id,
+                "signal_type": payload.signal_type,
+                "reason": classification.reject_reason,
                 "reject_reason": classification.reject_reason,
             },
         )
