@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     GITHUB_TOKEN: str = ""
     GITHUB_TOKENS: str = ""
     MARKETPLACE_PROXY_URL: str = ""
+    RESIDENTIAL_PROXY_URL: str = ""
     GEMINI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
     OPERATOR_SECRET_KEY: str = "dev-secret-key-change-me"

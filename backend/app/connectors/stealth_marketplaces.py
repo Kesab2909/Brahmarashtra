@@ -8,7 +8,7 @@ import random
 import re
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -281,8 +281,45 @@ FREELANCE_BOARD_CONFIGS: tuple[tuple[str, str], ...] = (
     ("contra", "https://contra.com/discover/projects?q={q}"),
     ("bark", "https://www.bark.com/en/us/s/?q={q}"),
     ("clutch", "https://clutch.co/it-services/cybersecurity?q={q}"),
-    ("freelancer", "https://www.freelancer.com/jobs/?keyword={q}"),
 )
+
+FREELANCE_RSS_FEEDS: dict[str, str] = {
+    "codeur": "https://www.codeur.com/projects.rss?q={q}",
+}
+
+FREELANCER_API_URL = "https://www.freelancer.com/api/projects/0.1/projects/active/"
+FREELANCER_QUERIES: tuple[str, ...] = (
+    "aws",
+    "github actions",
+    "terraform",
+    "devops",
+    "ci cd",
+    "cloud security",
+)
+
+TURNSTILE_FALLBACK_PLATFORMS: frozenset[str] = frozenset(
+    {"upwork", "peopleperhour", "contra", "fiverr", "bark", "clutch"}
+)
+
+
+def is_cloudflare_challenge(
+    status_code: int,
+    headers: Mapping[str, str] | None = None,
+    html: str | None = None,
+) -> bool:
+    """Detect Cloudflare Turnstile / JS challenge walls from HTTP status, headers, or HTML."""
+    lower_headers = {str(k).lower(): str(v).lower() for k, v in (headers or {}).items()}
+    if "challenge" in lower_headers.get("cf-mitigated", ""):
+        return True
+    body = (html or "").lower()
+    if any(
+        marker in body
+        for marker in ("just a moment...", "cf-turnstile", "challenges.cloudflare.com")
+    ):
+        return True
+    if status_code in {403, 503} and ("cloudflare" in lower_headers.get("server", "")):
+        return True
+    return False
 
 JOB_BOARD_SEARCH_CONFIGS: tuple[tuple[str, str], ...] = (
     ("wellfound", "https://wellfound.com/jobs?q={q}"),
@@ -436,7 +473,8 @@ class UnrestrictedFreeProxyPool:
         refresh_interval_seconds: float = 600.0,
         min_pool_size: int = 3,
         health_check_batch_size: int = 25,
-        health_check_timeout: float = 3.5,
+        health_check_timeout: float = 2.5,
+        preflight_timeout: float = 8.0,
     ) -> None:
         self._explicit_proxy_url = (explicit_proxy_url or "").strip()
         self._session_factory = session_factory
@@ -444,8 +482,9 @@ class UnrestrictedFreeProxyPool:
         self._health_check_url = health_check_url
         self._refresh_interval_seconds = refresh_interval_seconds
         self._min_pool_size = max(1, min_pool_size)
-        self._health_check_batch_size = max(1, health_check_batch_size)
+        self._health_check_batch_size = max(1, min(25, health_check_batch_size))
         self._health_check_timeout = health_check_timeout
+        self._preflight_timeout = max(0.5, preflight_timeout)
         self._verified: list[str] = (
             [self._explicit_proxy_url] if self._explicit_proxy_url else []
         )
@@ -548,16 +587,24 @@ class UnrestrictedFreeProxyPool:
             if self._explicit_proxy_url and self._explicit_proxy_url not in self._bad_proxies:
                 verified.append(self._explicit_proxy_url)
 
-            candidates = await self.fetch_candidates()
-            batch_size = self._health_check_batch_size
-            for start in range(0, len(candidates), batch_size):
-                batch = candidates[start : start + batch_size]
+            async def _probe_once() -> None:
+                candidates = await self.fetch_candidates()
+                batch = candidates[: self._health_check_batch_size]
+                if not batch:
+                    return
                 healthy = await self.health_check_batch(batch)
                 for proxy in healthy:
                     if proxy not in verified:
                         verified.append(proxy)
-                if len(verified) >= self._min_pool_size:
-                    break
+
+            try:
+                await asyncio.wait_for(_probe_once(), timeout=self._preflight_timeout)
+            except TimeoutError:
+                logger.warning(
+                    "Free proxy pre-flight hit %.1fs timeout; continuing with %d verified proxies.",
+                    self._preflight_timeout,
+                    len(verified),
+                )
 
             self._verified = verified
             self._cursor = 0
@@ -609,6 +656,7 @@ class StealthMarketplacesConnector(BaseConnector):
         proxy_url: str | None = None,
         proxy_pool: UnrestrictedFreeProxyPool | None = None,
         session_factory: Callable[..., Any] | None = None,
+        browser_fetcher: Callable[[str], Any] | None = None,
         keywords: Sequence[str] = CORE_SEARCH_KEYWORDS,
         keywords_per_run: int = 4,
         ats_slugs_per_provider: int = 35,
@@ -616,12 +664,15 @@ class StealthMarketplacesConnector(BaseConnector):
         timeout: float = 25.0,
         max_retries: int = 2,
     ) -> None:
-        self._proxy_url = (
-            (getattr(settings, "MARKETPLACE_PROXY_URL", "") or "").strip()
-            if proxy_url is None
-            else proxy_url.strip()
-        )
+        if proxy_url is not None:
+            resolved_proxy = proxy_url.strip()
+        else:
+            res_proxy = (getattr(settings, "RESIDENTIAL_PROXY_URL", "") or "").strip()
+            mkt_proxy = (getattr(settings, "MARKETPLACE_PROXY_URL", "") or "").strip()
+            resolved_proxy = res_proxy or mkt_proxy
+        self._proxy_url = resolved_proxy
         self._session_factory = session_factory
+        self._browser_fetcher = browser_fetcher
         self._proxy_pool = proxy_pool or UnrestrictedFreeProxyPool(
             explicit_proxy_url=self._proxy_url,
             session_factory=session_factory,
@@ -632,6 +683,8 @@ class StealthMarketplacesConnector(BaseConnector):
         self._jitter_range = jitter_range
         self._timeout = timeout
         self._max_retries = max(0, max_retries)
+        self._cloudflare_blocked_count = 0
+        self.last_stats: dict[str, Any] = {}
 
     def _build_proxies(self) -> dict[str, str] | None:
         if not self._proxy_url:
@@ -652,6 +705,56 @@ class StealthMarketplacesConnector(BaseConnector):
         if high > 0 and high >= low:
             await asyncio.sleep(random.uniform(low, high))
 
+    async def _fetch_via_playwright(self, url: str) -> Any | None:
+        """Optional headless Chromium stealth fallback for Cloudflare Turnstile walls."""
+        if self._browser_fetcher is not None:
+            try:
+                html = await self._browser_fetcher(url)
+                if isinstance(html, str) and html.strip():
+                    return type(
+                        "_BrowserResp",
+                        (),
+                        {"status_code": 200, "text": html, "headers": {}, "cookies": {}},
+                    )()
+                return html
+            except Exception as exc:
+                logger.debug("Injected browser_fetcher failed for %s: %s", url, exc)
+                return None
+
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            return None
+
+        try:
+            async with async_playwright() as pw:
+                launch_kwargs: dict[str, Any] = {
+                    "headless": True,
+                    "args": [
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-sandbox",
+                    ],
+                }
+                if self._proxy_url:
+                    launch_kwargs["proxy"] = {"server": self._proxy_url}
+                browser = await pw.chromium.launch(**launch_kwargs)
+                try:
+                    page = await browser.new_page()
+                    await page.goto(url, wait_until="domcontentloaded", timeout=12_000)
+                    html = await page.content()
+                    if is_cloudflare_challenge(200, {}, html):
+                        return None
+                    return type(
+                        "_BrowserResp",
+                        (),
+                        {"status_code": 200, "text": html, "headers": {}, "cookies": {}},
+                    )()
+                finally:
+                    await browser.close()
+        except Exception as exc:
+            logger.debug("Playwright stealth fallback unavailable/failed for %s: %s", url, exc)
+            return None
+
     async def _stealth_request(
         self,
         session: Any,
@@ -660,8 +763,10 @@ class StealthMarketplacesConnector(BaseConnector):
         *,
         headers: dict[str, str] | None = None,
         json_body: dict[str, Any] | None = None,
+        platform: str | None = None,
     ) -> Any | None:
-        """Execute a curl_cffi request with proxy rotation, jitter, and 403/429 failover."""
+        """Execute a curl_cffi request with proxy rotation, Turnstile detection, and fallback."""
+        saw_cloudflare = False
         for attempt in range(self._max_retries + 1):
             if attempt > 0:
                 await self._jitter()
@@ -687,6 +792,13 @@ class StealthMarketplacesConnector(BaseConnector):
                 continue
 
             status_code = getattr(resp, "status_code", 0)
+            resp_headers = getattr(resp, "headers", None)
+            resp_text = getattr(resp, "text", "") or ""
+            if is_cloudflare_challenge(status_code, resp_headers, resp_text):
+                saw_cloudflare = True
+                self._cloudflare_blocked_count += 1
+                self._proxy_pool.mark_bad(proxy)
+                continue
             if status_code in {403, 429}:
                 logger.debug(
                     "Stealth %s on %s via %s (attempt %d)",
@@ -700,6 +812,9 @@ class StealthMarketplacesConnector(BaseConnector):
             if 200 <= status_code < 300:
                 return resp
             return None
+
+        if saw_cloudflare and method == "GET" and platform in TURNSTILE_FALLBACK_PLATFORMS:
+            return await self._fetch_via_playwright(url)
         return None
 
     def _classify_and_accept(self, payload: RawSignalPayload) -> RawSignalPayload | None:
@@ -727,7 +842,10 @@ class StealthMarketplacesConnector(BaseConnector):
     ) -> list[RawSignalPayload]:
         """Fetch Upwork jobs via visitor_gql_token + GraphQL using rotating proxy pool."""
         init_resp = await self._stealth_request(
-            session, "GET", "https://www.upwork.com/nx/search/jobs/?q=aws"
+            session,
+            "GET",
+            "https://www.upwork.com/nx/search/jobs/?q=aws",
+            platform="upwork",
         )
         if init_resp is None:
             return []
@@ -910,6 +1028,105 @@ class StealthMarketplacesConnector(BaseConnector):
                 results.append(accepted)
         return results
 
+    async def _fetch_freelancer_direct(
+        self,
+        session: Any,
+        now: datetime,
+    ) -> list[RawSignalPayload]:
+        """Query Freelancer.com direct unauthenticated JSON API (no proxy required)."""
+        results: list[RawSignalPayload] = []
+        seen_ids: set[str] = set()
+        for q in FREELANCER_QUERIES:
+            url = (
+                f"{FREELANCER_API_URL}?query={quote_plus(q)}"
+                "&limit=20&job_details=true&user_details=true"
+            )
+            try:
+                resp = await session.get(url)
+                if not (200 <= getattr(resp, "status_code", 0) < 300):
+                    continue
+                body = resp.json()
+            except Exception:
+                continue
+
+            result_obj = (body or {}).get("result") if isinstance(body, dict) else None
+            projects = (result_obj or {}).get("projects") if isinstance(result_obj, dict) else None
+            users = (result_obj or {}).get("users") if isinstance(result_obj, dict) else {}
+            if not isinstance(projects, list):
+                continue
+
+            for proj in projects:
+                if not isinstance(proj, dict):
+                    continue
+                pid = str(proj.get("id") or "").strip()
+                title = str(proj.get("title") or "").strip()
+                desc = str(
+                    proj.get("preview_description") or proj.get("description") or ""
+                ).strip()
+                if not pid or not title or pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                seo_url = str(proj.get("seo_url") or "").strip().lstrip("/")
+                proj_url = (
+                    f"https://www.freelancer.com/projects/{seo_url}"
+                    if seo_url
+                    else f"https://www.freelancer.com/projects/{pid}"
+                )
+                currency_obj = proj.get("currency") or {}
+                currency_code = str(currency_obj.get("code") or "USD").strip()
+                budget_obj = proj.get("budget") or {}
+                b_min = budget_obj.get("minimum")
+                b_max = budget_obj.get("maximum")
+                budget_amount = b_max if b_max is not None else b_min
+
+                owner_id = str(proj.get("owner_id") or "")
+                owner_info = users.get(owner_id, {}) if isinstance(users, dict) else {}
+                owner_status = (
+                    owner_info.get("status") if isinstance(owner_info, dict) else {}
+                ) or {}
+                payment_verified_flag = bool(
+                    owner_status.get("payment_verified")
+                    or proj.get("payment_verified")
+                )
+
+                raw_meta, match_score = extract_payment_and_budget_metadata(
+                    f"{title} {desc}",
+                    amount=(
+                        {"amount": budget_amount, "currencyCode": currency_code}
+                        if budget_amount is not None
+                        else None
+                    ),
+                    client_info={"paymentVerified": payment_verified_flag},
+                )
+                raw = RawSignalPayload(
+                    source_name="freelancer",
+                    external_id=f"freelancer:{pid}",
+                    source_url=proj_url,
+                    company_name=f"Freelancer Client ({pid[:8]})",
+                    domain_hint=None,
+                    signal_type="freelance_marketplace_lead",
+                    signal_category=SignalCategory.ACTIVE_DEMAND,
+                    evidence_scope=EvidenceScope.MARKETPLACE_LISTING,
+                    raw_excerpt=f"[FREELANCER] {title} — {desc[:240]}"[:500],
+                    structured_data={
+                        "platform": "freelancer",
+                        "channel": "freelancer",
+                        "opportunity_type": "freelance",
+                        "job_title": title,
+                        "description": desc[:1000],
+                        "keyword": q,
+                        "payment_verified": raw_meta["payment_verified"],
+                        "budget": raw_meta["budget"],
+                        "match_score": match_score,
+                        "raw_metadata": raw_meta,
+                    },
+                    captured_at=_parse_dt(proj.get("submitdate"), now),
+                )
+                accepted = self._classify_and_accept(raw)
+                if accepted is not None:
+                    results.append(accepted)
+        return results
+
     async def _fetch_freelance_boards(
         self,
         session: Any,
@@ -922,8 +1139,61 @@ class StealthMarketplacesConnector(BaseConnector):
         for platform, template in FREELANCE_BOARD_CONFIGS:
             try:
                 await self._jitter()
+                rss_template = FREELANCE_RSS_FEEDS.get(platform)
+                if rss_template:
+                    try:
+                        rss_resp = await session.get(rss_template.format(q=quote_plus(kw)))
+                        if 200 <= getattr(rss_resp, "status_code", 0) < 300:
+                            root = ET.fromstring(getattr(rss_resp, "text", "") or "")
+                            rss_items = root.findall("./channel/item")
+                            if rss_items:
+                                for item in rss_items[:25]:
+                                    title = (item.findtext("title") or "").strip()
+                                    link = (item.findtext("link") or "").strip()
+                                    desc = (item.findtext("description") or "").strip()
+                                    if (
+                                        not title
+                                        or not link
+                                        or link in seen_urls
+                                        or not _matches_core_stack(f"{title} {desc}")
+                                    ):
+                                        continue
+                                    seen_urls.add(link)
+                                    raw_meta, match_score = extract_payment_and_budget_metadata(
+                                        f"{title} {desc}"
+                                    )
+                                    raw = RawSignalPayload(
+                                        source_name=platform,
+                                        external_id=f"{platform}_rss:{link}",
+                                        source_url=link,
+                                        company_name=f"{platform.title()} Lead",
+                                        domain_hint=None,
+                                        signal_type="freelance_marketplace_lead",
+                                        signal_category=SignalCategory.ACTIVE_DEMAND,
+                                        evidence_scope=EvidenceScope.MARKETPLACE_LISTING,
+                                        raw_excerpt=f"[{platform.upper()}] {title}"[:500],
+                                        structured_data={
+                                            "platform": platform,
+                                            "channel": platform,
+                                            "opportunity_type": "freelance",
+                                            "job_title": title,
+                                            "description": desc[:800],
+                                            "payment_verified": raw_meta["payment_verified"],
+                                            "budget": raw_meta["budget"],
+                                            "match_score": match_score,
+                                            "raw_metadata": raw_meta,
+                                        },
+                                        captured_at=_parse_dt(item.findtext("pubDate"), now),
+                                    )
+                                    accepted = self._classify_and_accept(raw)
+                                    if accepted is not None:
+                                        results.append(accepted)
+                                continue
+                    except Exception:
+                        pass
+
                 url = template.format(q=quote_plus(kw))
-                resp = await self._stealth_request(session, "GET", url)
+                resp = await self._stealth_request(session, "GET", url, platform=platform)
                 if resp is None:
                     continue
                 results.extend(
@@ -1259,9 +1529,13 @@ class StealthMarketplacesConnector(BaseConnector):
                 timeout=self._timeout,
             )
 
+        start_mono = time.monotonic()
+        self._cloudflare_blocked_count = 0
+        last_error: str | None = None
         payloads: list[RawSignalPayload] = []
         async with _make_session() as session:
             tasks: list[tuple[str, Any]] = [
+                ("freelancer", self._fetch_freelancer_direct(session, now)),
                 ("upwork", self._fetch_upwork(session, keywords, now)),
                 ("freelance_boards", self._fetch_freelance_boards(session, keywords, now)),
                 ("linkedin", self._fetch_linkedin_guest(session, keywords, now)),
@@ -1275,9 +1549,19 @@ class StealthMarketplacesConnector(BaseConnector):
                     batch = await coro
                     payloads.extend(batch)
                 except Exception as exc:
+                    last_error = str(exc)
                     logger.warning(
                         "StealthMarketplacesConnector '%s' failed cleanly: %s",
                         platform_group,
                         exc,
                     )
+        elapsed_ms = round((time.monotonic() - start_mono) * 1000.0, 1)
+        self.last_stats = {
+            "connector": self.source_name,
+            "fetched_count": len(payloads),
+            "cloudflare_blocked_count": self._cloudflare_blocked_count,
+            "elapsed_ms": elapsed_ms,
+            "error": last_error,
+        }
+        logger.info("connector_summary=%s", self.last_stats)
         return payloads

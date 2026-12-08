@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 import uuid
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -107,10 +108,40 @@ async def execute_claimed_job(db: AsyncSession, job: JobQueue) -> dict[str, int]
     limit = int(job.payload.get("limit", 40))
     since = datetime.now(UTC) - timedelta(hours=since_hours)
 
-    if isinstance(connector, GitHubIntelConnector):
-        payloads = await connector.fetch_new(since, limit=limit)
-    else:
-        payloads = await connector.fetch_new(since)
+    fetch_timeout = 45.0 if isinstance(connector, StealthMarketplacesConnector) else 30.0
+    start_mono = time.monotonic()
+    try:
+        if isinstance(connector, GitHubIntelConnector):
+            payloads = await asyncio.wait_for(
+                connector.fetch_new(since, limit=limit),
+                timeout=fetch_timeout,
+            )
+        else:
+            payloads = await asyncio.wait_for(
+                connector.fetch_new(since),
+                timeout=fetch_timeout,
+            )
+    except TimeoutError:
+        elapsed_ms = round((time.monotonic() - start_mono) * 1000.0, 1)
+        logger.warning(
+            "connector_job_summary connector=%s fetched_count=0 "
+            "cloudflare_blocked_count=0 elapsed_ms=%.1f error=timeout_after_%ds",
+            connector.source_name,
+            elapsed_ms,
+            int(fetch_timeout),
+        )
+        raise
+
+    elapsed_ms = round((time.monotonic() - start_mono) * 1000.0, 1)
+    cf_blocked = int(getattr(connector, "last_stats", {}).get("cloudflare_blocked_count", 0))
+    logger.info(
+        "connector_job_summary connector=%s fetched_count=%d "
+        "cloudflare_blocked_count=%d elapsed_ms=%.1f error=None",
+        connector.source_name,
+        len(payloads),
+        cf_blocked,
+        elapsed_ms,
+    )
 
     ingested = 0
     duplicates = 0
@@ -310,18 +341,22 @@ async def enqueue_daily_partner_and_issue_jobs(
 async def enqueue_startup_sync_jobs(session_factory=AsyncSessionLocal) -> None:
     """Seed registry and trigger immediate sync across all non-IMAP & IMAP connectors."""
     startup_specs: tuple[tuple[str, str, int, dict[str, Any]], ...] = (
-        ("connector_partner_dir", "partner_dir", 24 * 7, {}),
         ("connector_github_intel", "github_intel", 24 * 7, {"limit": 25}),
+        ("connector_intent_communities", "intent_communities", 24 * 7, {}),
+        ("connector_compliance_ecosystem", "compliance_ecosystem", 24 * 7, {}),
+        ("connector_hiring_ats", "hiring_ats", 24 * 7, {}),
+        ("connector_partner_dir", "partner_dir", 24 * 7, {}),
         ("connector_github_issues", "github_issues", 24 * 7, {}),
         ("connector_github_advisories", "github_advisories", 24 * 7, {}),
         ("connector_launch_radar", "launch_radar", 24 * 14, {}),
-        ("connector_hiring_ats", "hiring_ats", 24 * 7, {}),
         ("connector_funding_intel", "funding_intel", 24 * 30, {}),
         *[
             (f"connector_{name}", name, 24 * 7, {})
             for name in _PUBLIC_BOARD_CONNECTORS
+            if name not in {"intent_communities", "compliance_ecosystem", "stealth_marketplaces"}
         ],
         ("connector_marketplace_imap", "marketplace_imap", 24 * 7, {}),
+        ("connector_stealth_marketplaces", "stealth_marketplaces", 24 * 7, {}),
     )
     async with session_factory() as db:
         await seed_registry(db)

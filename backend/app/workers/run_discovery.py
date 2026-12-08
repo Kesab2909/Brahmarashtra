@@ -2,6 +2,8 @@
 
 import argparse
 import asyncio
+import logging
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -38,6 +40,15 @@ from app.db.seed import seed_registry
 from app.db.session import AsyncSessionLocal, engine
 from app.pipeline.ingestion_service import ingest_payload
 from app.pipeline.scorer import score_opportunity
+
+logger = logging.getLogger(__name__)
+
+_FAST_PRIORITY_ORDER: tuple[str, ...] = (
+    "github_intel",
+    "intent_communities",
+    "compliance_ecosystem",
+    "remotive",
+)
 
 CONNECTOR_FACTORIES: dict[str, type[BaseConnector]] = {
     "crt_trust": CrtTrustConnector,
@@ -101,11 +112,18 @@ async def run_discovery(
     touched_opportunities: set[uuid.UUID] = set()
     default_remote_limit = 20
 
-    # Run primary discovery connectors (e.g., github_intel, crt_trust) before hiring_ats
-    # so newly discovered Company domains feed ATS board corroboration in the same pass.
-    ordered_names = [n for n in connector_names if n != "hiring_ats"]
+    # Run fast unblocked API/RSS connectors first, then hiring_ats, and stealth_marketplaces last.
+    priority_first = [n for n in _FAST_PRIORITY_ORDER if n in connector_names]
+    middle = [
+        n
+        for n in connector_names
+        if n not in _FAST_PRIORITY_ORDER and n not in {"hiring_ats", "stealth_marketplaces"}
+    ]
+    ordered_names = priority_first + middle
     if "hiring_ats" in connector_names:
         ordered_names.append("hiring_ats")
+    if "stealth_marketplaces" in connector_names:
+        ordered_names.append("stealth_marketplaces")
 
     for name in ordered_names:
         factory = CONNECTOR_FACTORIES.get(name)
@@ -123,18 +141,66 @@ async def run_discovery(
             if limit is not None
             else (0 if name in {"partner_dir", "github_advisories"} else default_remote_limit)
         )
+        fetch_timeout = 45.0 if name == "stealth_marketplaces" else 30.0
+        start_mono = time.monotonic()
+        cf_blocked = 0
+        fetch_err: str | None = None
         try:
             if isinstance(connector, GitHubIntelConnector):
-                payloads = await connector.fetch_new(
-                    since,
-                    limit=connector_limit if connector_limit > 0 else default_remote_limit,
+                payloads = await asyncio.wait_for(
+                    connector.fetch_new(
+                        since,
+                        limit=connector_limit if connector_limit > 0 else default_remote_limit,
+                    ),
+                    timeout=fetch_timeout,
                 )
             else:
-                payloads = await connector.fetch_new(since)
+                payloads = await asyncio.wait_for(
+                    connector.fetch_new(since),
+                    timeout=fetch_timeout,
+                )
+            cf_blocked = int(
+                getattr(connector, "last_stats", {}).get("cloudflare_blocked_count", 0)
+            )
+        except TimeoutError:
+            error_count += 1
+            fetch_err = f"timeout_after_{int(fetch_timeout)}s"
+            elapsed_ms = round((time.monotonic() - start_mono) * 1000.0, 1)
+            logger.warning(
+                "connector_run_summary connector=%s fetched_count=0 "
+                "cloudflare_blocked_count=%d elapsed_ms=%.1f error=%s",
+                name,
+                cf_blocked,
+                elapsed_ms,
+                fetch_err,
+            )
+            print(f"[WARN] Connector '{name}' timed out after {fetch_timeout:.0f}s.")
+            continue
         except Exception as exc:
             error_count += 1
+            fetch_err = str(exc)
+            elapsed_ms = round((time.monotonic() - start_mono) * 1000.0, 1)
+            logger.warning(
+                "connector_run_summary connector=%s fetched_count=0 "
+                "cloudflare_blocked_count=%d elapsed_ms=%.1f error=%s",
+                name,
+                cf_blocked,
+                elapsed_ms,
+                fetch_err,
+            )
             print(f"[WARN] Connector '{name}' failed: {exc}")
             continue
+
+        elapsed_ms = round((time.monotonic() - start_mono) * 1000.0, 1)
+        logger.info(
+            "connector_run_summary connector=%s fetched_count=%d "
+            "cloudflare_blocked_count=%d elapsed_ms=%.1f error=%s",
+            name,
+            len(payloads),
+            cf_blocked,
+            elapsed_ms,
+            fetch_err,
+        )
 
         if connector_limit > 0:
             payloads = payloads[:connector_limit]

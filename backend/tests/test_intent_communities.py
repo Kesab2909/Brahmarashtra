@@ -202,9 +202,13 @@ async def test_payment_verified_and_budget_metadata_boost() -> None:
     now = datetime.now(UTC)
 
     class _FakeResp:
-        def __init__(self, status_code: int, text: str) -> None:
+        def __init__(self, status_code: int, text: str = "", json_data: Any = None) -> None:
             self.status_code = status_code
             self.text = text
+            self._json_data = json_data
+
+        def json(self) -> Any:
+            return self._json_data
 
     class _FakeSess:
         def __init__(self, **_kw: Any) -> None:
@@ -227,15 +231,25 @@ async def test_payment_verified_and_budget_metadata_boost() -> None:
                     </div>
                     """,
                 )
-            if "freelancer.com" in url:
+            if "freelancer.com/api/projects/0.1/projects/active/" in url:
                 return _FakeResp(
                     200,
-                    """
-                    <div class="job-card">
-                      <h3><a href="/projects/devops/222">Terraform & Kubernetes DevSecOps</a></h3>
-                      <p>Verified Payment. $85/hr</p>
-                    </div>
-                    """,
+                    json_data={
+                        "result": {
+                            "projects": [
+                                {
+                                    "id": 222,
+                                    "title": "Terraform & Kubernetes DevSecOps",
+                                    "preview_description": "Verified Payment. $85/hr",
+                                    "seo_url": "devops/222",
+                                    "currency": {"code": "USD"},
+                                    "budget": {"minimum": 85, "maximum": 85},
+                                    "owner_id": 10,
+                                }
+                            ],
+                            "users": {"10": {"status": {"payment_verified": True}}},
+                        }
+                    },
                 )
             return _FakeResp(404, "")
 

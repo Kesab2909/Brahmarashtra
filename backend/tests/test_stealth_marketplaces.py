@@ -634,3 +634,226 @@ async def test_stealth_connector_rotates_free_proxy_on_403_and_429() -> None:
     upwork_items = [p for p in payloads if p.source_name == "upwork"]
     assert len(upwork_items) == 1
     assert str(upwork_items[0].source_url) == "https://www.upwork.com/jobs/~01freeproxy"
+
+
+@pytest.mark.asyncio
+async def test_freelancer_direct_json_api_budget_and_payment_verified() -> None:
+    """Verify Freelancer.com direct JSON API parsing, budget, and payment_verified."""
+    now = datetime.now(UTC)
+    routes: dict[str, list[_FakeResponse]] = {
+        "freelancer.com/api/projects/0.1/projects/active/": [
+            _FakeResponse(
+                status_code=200,
+                json_data={
+                    "result": {
+                        "projects": [
+                            {
+                                "id": 391001,
+                                "title": "AWS OIDC & Terraform CI/CD Security Audit",
+                                "preview_description": (
+                                    "Need DevSecOps engineer for GitHub Actions OIDC and Terraform."
+                                ),
+                                "seo_url": "devops/aws-oidc-terraform-391001",
+                                "currency": {"code": "USD"},
+                                "budget": {"minimum": 1500, "maximum": 3000},
+                                "owner_id": 7701,
+                                "submitdate": int(now.timestamp()),
+                            }
+                        ],
+                        "users": {
+                            "7701": {"status": {"payment_verified": True}},
+                        },
+                    }
+                },
+            )
+        ]
+    }
+
+    connector = StealthMarketplacesConnector(
+        proxy_url="http://explicit:8080",
+        session_factory=lambda **kw: _FakeStealthSession(routes, **kw),
+        keywords=("AWS OIDC",),
+        keywords_per_run=1,
+        ats_slugs_per_provider=1,
+        jitter_range=(0.0, 0.0),
+    )
+    payloads = await connector.fetch_new(now - timedelta(days=1))
+    fl_items = [p for p in payloads if p.source_name == "freelancer"]
+    assert len(fl_items) == 1
+    item = fl_items[0]
+    assert str(item.source_url) == (
+        "https://www.freelancer.com/projects/devops/aws-oidc-terraform-391001"
+    )
+    assert item.structured_data["payment_verified"] is True
+    assert item.structured_data["budget"] == "3000 USD"
+    assert item.structured_data["match_score"] == 95.0
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_turnstile_detection_and_playwright_fallback() -> None:
+    """Verify is_cloudflare_challenge detection and graceful Playwright fallback."""
+    from app.connectors.stealth_marketplaces import is_cloudflare_challenge
+
+    assert is_cloudflare_challenge(403, {"cf-mitigated": "challenge"}, "") is True
+    assert is_cloudflare_challenge(503, {}, "<title>Just a moment...</title>") is True
+    assert is_cloudflare_challenge(200, {}, '<div class="cf-turnstile"></div>') is True
+    assert is_cloudflare_challenge(200, {"server": "nginx"}, "<html>OK</html>") is False
+
+    now = datetime.now(UTC)
+    routes: dict[str, list[_FakeResponse]] = {
+        "peopleperhour.com": [
+            _FakeResponse(
+                status_code=403,
+                text="<html><title>Just a moment...</title></html>",
+            )
+        ]
+    }
+
+    # 1) When Playwright/browser_fetcher is absent/returns None, gracefully skips without crash.
+    async def _no_browser(_url: str) -> Any:
+        return None
+
+    c_no_pw = StealthMarketplacesConnector(
+        proxy_url="http://explicit:8080",
+        session_factory=lambda **kw: _FakeStealthSession(routes, **kw),
+        browser_fetcher=_no_browser,
+        keywords=("AWS OIDC",),
+        keywords_per_run=1,
+        ats_slugs_per_provider=1,
+        jitter_range=(0.0, 0.0),
+        max_retries=0,
+    )
+    await c_no_pw.fetch_new(now - timedelta(days=1))
+    assert c_no_pw.last_stats["cloudflare_blocked_count"] >= 1
+
+    # 2) When browser_fetcher succeeds, Turnstile-gated HTML is parsed into payloads.
+    async def _working_browser(url: str) -> str:
+        if "peopleperhour.com" in url:
+            return """
+            <div class="project-item">
+              <h3><a href="/freelance-jobs/999">AWS OIDC &amp; DevSecOps Hardening</a></h3>
+              <p>Payment Verified. Budget: $2000</p>
+            </div>
+            """
+        return ""
+
+    c_pw = StealthMarketplacesConnector(
+        proxy_url="http://explicit:8080",
+        session_factory=lambda **kw: _FakeStealthSession(routes, **kw),
+        browser_fetcher=_working_browser,
+        keywords=("AWS OIDC",),
+        keywords_per_run=1,
+        ats_slugs_per_provider=1,
+        jitter_range=(0.0, 0.0),
+        max_retries=0,
+    )
+    payloads = await c_pw.fetch_new(now - timedelta(days=1))
+    pph_items = [p for p in payloads if p.source_name == "peopleperhour"]
+    assert len(pph_items) == 1
+    assert pph_items[0].structured_data["payment_verified"] is True
+
+
+@pytest.mark.asyncio
+async def test_proxy_pool_8s_cap_residential_priority_and_discovery_ordering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 8s proxy preflight cap, RESIDENTIAL_PROXY_URL priority, and connector order."""
+    import asyncio as _asyncio
+
+    from app.config import settings
+    from app.connectors.stealth_marketplaces import UnrestrictedFreeProxyPool
+    from app.workers import run_discovery as rd
+
+    # 1) RESIDENTIAL_PROXY_URL takes priority over MARKETPLACE_PROXY_URL
+    monkeypatch.setattr(settings, "RESIDENTIAL_PROXY_URL", "http://res-user:pass@res.proxy:7777")
+    monkeypatch.setattr(settings, "MARKETPLACE_PROXY_URL", "http://mkt.proxy:8080")
+    conn = StealthMarketplacesConnector()
+    assert conn._proxy_url == "http://res-user:pass@res.proxy:7777"
+
+    # 2) Strict preflight timeout cap returns quickly without hanging
+    class _SlowSession:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _SlowSession:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def get(self, _url: str) -> _FakeResponse:
+            await _asyncio.sleep(1.0)
+            return _FakeResponse(status_code=200, text="1.2.3.4:8080\n")
+
+    pool = UnrestrictedFreeProxyPool(
+        session_factory=lambda **kw: _SlowSession(**kw),
+        preflight_timeout=0.05,
+    )
+    verified = await pool.refresh(force=True)
+    assert verified == []
+
+    # 3) Discovery execution ordering puts fast APIs first and stealth_marketplaces last
+    execution_order: list[str] = []
+
+    class _StubConnector:
+        def __init__(self, name: str) -> None:
+            self.source_name = name
+
+        async def fetch_new(self, _since: datetime, **_kw: Any) -> list[Any]:
+            execution_order.append(self.source_name)
+            return []
+
+    async def _noop_seed() -> None:
+        return None
+
+    async def _stub_ats() -> _StubConnector:
+        return _StubConnector("hiring_ats")
+
+    class _EmptyScalar:
+        def all(self) -> list[Any]:
+            return []
+
+    class _StubDb:
+        async def __aenter__(self) -> _StubDb:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def execute(self, _stmt: Any) -> _EmptyScalar:
+            return _EmptyScalar()
+
+    monkeypatch.setattr(rd, "seed_registry", _noop_seed)
+    monkeypatch.setattr(rd, "_build_hiring_corroboration_connector", _stub_ats)
+    monkeypatch.setattr(rd, "AsyncSessionLocal", lambda: _StubDb())
+    for cname in (
+        "github_intel",
+        "intent_communities",
+        "compliance_ecosystem",
+        "remotive",
+        "stealth_marketplaces",
+    ):
+        monkeypatch.setitem(
+            rd.CONNECTOR_FACTORIES,
+            cname,
+            lambda n=cname: _StubConnector(n),
+        )
+
+    await rd.run_discovery(
+        [
+            "stealth_marketplaces",
+            "hiring_ats",
+            "remotive",
+            "compliance_ecosystem",
+            "intent_communities",
+            "github_intel",
+        ]
+    )
+    assert execution_order == [
+        "github_intel",
+        "intent_communities",
+        "compliance_ecosystem",
+        "remotive",
+        "hiring_ats",
+        "stealth_marketplaces",
+    ]
