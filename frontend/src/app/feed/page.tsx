@@ -534,9 +534,13 @@ function OpportunityFeedContent() {
       });
       await loadFeed();
     } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Failed to clean noise.";
       setPruneNotice({
         type: "error",
-        text: err instanceof ApiError ? err.message : "Failed to clean noise.",
+        text: msg,
       });
     } finally {
       setCleaningNoise(false);
@@ -655,7 +659,8 @@ function OpportunityFeedContent() {
 
       {pruneNotice && (
         <div
-          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+          role="alert"
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-medium ${
             pruneNotice.type === "ok"
               ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
               : "border-rose-500/40 bg-rose-500/10 text-rose-300"

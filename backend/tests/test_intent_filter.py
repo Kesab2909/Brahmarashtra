@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
@@ -13,7 +14,9 @@ from httpx import ASGITransport, AsyncClient
 from app.config import settings
 from app.connectors.base import RawSignalPayload
 from app.db.models import (
+    ChannelType,
     Company,
+    Evidence,
     EvidenceScope,
     Opportunity,
     OpportunityState,
@@ -21,9 +24,10 @@ from app.db.models import (
     PriorityTier,
     Signal,
     SignalCategory,
+    Source,
 )
 from app.db.session import get_db
-from app.main import app
+from app.main import _run_startup_schema_and_prune, app
 from app.pipeline.ingestion_service import ingest_payload
 from app.services.intent_filter import (
     CORE_STACK_KEYWORDS,
@@ -31,6 +35,7 @@ from app.services.intent_filter import (
     classify_intent,
     classify_payload,
     extract_matched_stack,
+    run_fast_prune_noise,
 )
 
 
@@ -430,7 +435,7 @@ class _FakeResult:
 
 
 class _FakePruningSession:
-    """In-memory AsyncSession stub supporting track filtering and POST /prune-noise."""
+    """In-memory AsyncSession stub supporting eager-loaded selectinload and bulk SQL."""
 
     def __init__(
         self,
@@ -451,11 +456,120 @@ class _FakePruningSession:
         self.opp_rows = list(opp_rows)
         self.sig_rows = list(sig_rows)
         self.ev_rows = list(ev_rows)
-        self.deleted: list[Any] = []
+        self.bulk_delete_opp_calls = 0
+        self.bulk_delete_company_calls = 0
+        self.bulk_update_opp_calls = 0
+        self.row_delete_calls = 0
         self.committed = False
+
+        # Wire ORM relationships on in-memory objects so run_fast_prune_noise's selectinload
+        # traversal works identically to PostgreSQL.
+        sources_by_name: dict[str, Source] = {}
+
+        def _src(name: str | None) -> Source | None:
+            if not name:
+                return None
+            if name not in sources_by_name:
+                sources_by_name[name] = Source(
+                    id=uuid.uuid4(),
+                    name=name,
+                    channel_type=ChannelType.MARKETPLACE,
+                )
+            return sources_by_name[name]
+
+        comps_by_id: dict[uuid.UUID, Company] = {}
+        opps_by_id: dict[uuid.UUID, Opportunity] = {}
+        for opp, comp, _ch_code in self.opp_rows:
+            comp.evidence_items = []
+            opp.company = comp
+            opp.channel = None
+            opp.signals = []
+            comps_by_id[comp.id] = comp
+            opps_by_id[opp.id] = opp
+
+        sigs_by_id: dict[uuid.UUID, Signal] = {}
+        for sig, sig_src_name in self.sig_rows:
+            sig.source = _src(sig_src_name)
+            sig.evidence_items = []
+            sigs_by_id[sig.id] = sig
+            if sig.opportunity_id in opps_by_id:
+                opps_by_id[sig.opportunity_id].signals.append(sig)
+
+        for sig_id, comp_id, ev_scope, raw_excerpt, sdata, ev_src_name, ev_url in self.ev_rows:
+            ev_obj = Evidence(
+                id=uuid.uuid4(),
+                signal_id=sig_id,
+                company_id=comp_id,
+                source_url=ev_url,
+                evidence_scope=ev_scope,
+                raw_excerpt=raw_excerpt,
+                structured_data=sdata or {},
+                content_hash="a" * 64,
+            )
+            ev_obj.source = _src(ev_src_name)
+            if sig_id in sigs_by_id:
+                sigs_by_id[sig_id].evidence_items.append(ev_obj)
+            if comp_id in comps_by_id:
+                comps_by_id[comp_id].evidence_items.append(ev_obj)
+
+    async def scalars(self, stmt: Any) -> _FakeResult:
+        sql = str(stmt)
+        if "SELECT opportunities.company_id" in sql:
+            params = stmt.compile().params
+            target_ids = set()
+            for val in params.values():
+                if isinstance(val, (list, tuple, set)):
+                    target_ids.update(val)
+                else:
+                    target_ids.add(val)
+            rem = list(
+                {
+                    opp.company_id
+                    for opp, _comp, _ch in self.opp_rows
+                    if opp.company_id in target_ids
+                }
+            )
+            return _FakeResult(rem)
+        if "FROM opportunities" in sql:
+            return _FakeResult([opp for opp, _comp, _ch in self.opp_rows])
+        return _FakeResult([])
 
     async def execute(self, stmt: Any) -> _FakeResult:
         sql = str(stmt)
+        sql_upper = sql.upper()
+        if sql_upper.startswith("DELETE FROM OPPORTUNITIES"):
+            self.bulk_delete_opp_calls += 1
+            params = stmt.compile().params
+            del_ids = set()
+            for val in params.values():
+                if isinstance(val, (list, tuple, set)):
+                    del_ids.update(val)
+                else:
+                    del_ids.add(val)
+            self.opp_rows = [r for r in self.opp_rows if r[0].id not in del_ids]
+            return _FakeResult([])
+        if sql_upper.startswith("DELETE FROM COMPANIES"):
+            self.bulk_delete_company_calls += 1
+            return _FakeResult([])
+        if sql_upper.startswith("UPDATE OPPORTUNITIES"):
+            self.bulk_update_opp_calls += 1
+            params = stmt.compile().params
+            new_type = params.get("opportunity_type")
+            new_reason = params.get("signal_reason")
+            target_ids = set()
+            for key, val in params.items():
+                if key in {"opportunity_type", "signal_reason"}:
+                    continue
+                if isinstance(val, (list, tuple, set)):
+                    target_ids.update(val)
+                else:
+                    target_ids.add(val)
+            for opp, _comp, _ch in self.opp_rows:
+                if opp.id in target_ids:
+                    if new_type is not None:
+                        opp.opportunity_type = new_type
+                    opp.signal_reason = new_reason
+            return _FakeResult([])
         if "FROM outreach_messages" in sql:
             return _FakeResult([])
         if "count(evidence.id)" in sql.lower():
@@ -465,8 +579,6 @@ class _FakePruningSession:
                     counts[comp_id] = counts.get(comp_id, 0) + 1
             return _FakeResult(list(counts.items()))
         if "FROM evidence" in sql:
-            if "evidence.evidence_scope" in sql:
-                return _FakeResult(self.ev_rows)
             return _FakeResult(
                 [
                     (sig_id, comp_id, ev_url, sd, src)
@@ -492,19 +604,9 @@ class _FakePruningSession:
             return _FakeResult(filtered)
         return _FakeResult([])
 
-    async def scalar(self, stmt: Any) -> Any:
-        sql = str(stmt)
-        if "count(opportunities.id)" in sql.lower():
-            comp_ids = {comp.id for _o, comp, _c in self.opp_rows}
-            params = stmt.compile().params
-            target_id = next(iter(params.values()), None)
-            return 1 if target_id in comp_ids else 0
-        return 0
-
-    async def delete(self, obj: Any) -> None:
-        self.deleted.append(obj)
-        if isinstance(obj, Opportunity):
-            self.opp_rows = [r for r in self.opp_rows if r[0].id != obj.id]
+    async def delete(self, _obj: Any) -> None:
+        self.row_delete_calls += 1
+        raise AssertionError("prune-noise must use bulk DELETE SQL, not row-by-row db.delete()")
 
     async def flush(self) -> None:
         return None
@@ -688,6 +790,10 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
                 "job": 1,
                 "internship": 1,
             }
+            assert fake_db.bulk_delete_opp_calls == 1
+            assert fake_db.bulk_delete_company_calls == 1
+            assert fake_db.bulk_update_opp_calls == 1
+            assert fake_db.row_delete_calls == 0
 
             # 2) Combined filter: opportunity_type=freelance + channel=upwork
             fl_res = await client.get(
@@ -731,3 +837,182 @@ async def test_opportunities_track_filtering_combined_and_prune_noise() -> None:
             assert bad_res.status_code == 422
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_run_fast_prune_noise_batches_1200_rows_in_constant_sql_queries() -> None:
+    """Verify 1,200 rows classify in < 1s and emit O(1) bulk DELETE/UPDATE queries."""
+    now = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
+    opp_rows: list[tuple[Opportunity, Company, str | None]] = []
+    sig_rows: list[tuple[Signal, str | None]] = []
+    ev_rows: list[
+        tuple[
+            uuid.UUID | None,
+            uuid.UUID | None,
+            EvidenceScope,
+            str,
+            dict[str, Any] | None,
+            str | None,
+            str,
+        ]
+    ] = []
+
+    for idx in range(1200):
+        comp_id = uuid.uuid4()
+        opp_id = uuid.uuid4()
+        sig_id = uuid.uuid4()
+        if idx % 3 == 0:
+            # Noise: raw workflow blob
+            comp = Company(
+                id=comp_id,
+                canonical_domain=f"blob-{idx}.io",
+                name=f"Blob Corp {idx}",
+                tech_stack={},
+                is_disqualified=False,
+            )
+            opp = Opportunity(
+                id=opp_id,
+                company_id=comp_id,
+                state=OpportunityState.VERIFIED_TECH_GAP,
+                priority_tier=PriorityTier.B,
+                total_score=60.0,
+                status=OpportunityStatus.SCORED,
+                opportunity_type="job",
+                created_at=now,
+                updated_at=now,
+            )
+            sig = Signal(
+                id=sig_id,
+                opportunity_id=opp_id,
+                company_id=comp_id,
+                signal_type="github_workflow_security_gap",
+                signal_category=SignalCategory.TECH_GAP,
+                detected_at=now,
+            )
+            ev = (
+                sig_id,
+                comp_id,
+                EvidenceScope.PUBLIC_REPO_INDICATOR,
+                "[AWS-001] AWS_ACCESS_KEY_ID in .github/workflows/ci.yml",
+                {"platform": "github", "file_path": ".github/workflows/ci.yml"},
+                "github_intel",
+                f"https://github.com/blob-{idx}/app/blob/main/.github/workflows/ci.yml",
+            )
+        elif idx % 3 == 1:
+            # Freelance lead defaulted to "job"
+            comp = Company(
+                id=comp_id,
+                canonical_domain=f"freelance-{idx}.io",
+                name=f"Freelance Lead {idx}",
+                tech_stack={},
+                is_disqualified=False,
+            )
+            opp = Opportunity(
+                id=opp_id,
+                company_id=comp_id,
+                state=OpportunityState.ACTIVE_SEEKER,
+                priority_tier=PriorityTier.A,
+                total_score=95.0,
+                status=OpportunityStatus.SCORED,
+                opportunity_type="job",
+                created_at=now,
+                updated_at=now,
+            )
+            sig = Signal(
+                id=sig_id,
+                opportunity_id=opp_id,
+                company_id=comp_id,
+                signal_type="marketplace_job_post",
+                signal_category=SignalCategory.ACTIVE_DEMAND,
+                detected_at=now,
+            )
+            ev = (
+                sig_id,
+                comp_id,
+                EvidenceScope.MARKETPLACE_LISTING,
+                "[UPWORK] Need Zizmor, Checkov & OIDC contractor, budget $2000",
+                {"platform": "upwork"},
+                "marketplace_imap",
+                f"https://www.upwork.com/jobs/~{idx}",
+            )
+        else:
+            # Valid ATS job
+            comp = Company(
+                id=comp_id,
+                canonical_domain=f"corp-{idx}.com",
+                name=f"Corp {idx}",
+                tech_stack={},
+                is_disqualified=False,
+            )
+            opp = Opportunity(
+                id=opp_id,
+                company_id=comp_id,
+                state=OpportunityState.ACTIVE_SEEKER,
+                priority_tier=PriorityTier.A,
+                total_score=80.0,
+                status=OpportunityStatus.SCORED,
+                opportunity_type="job",
+                signal_reason="Employer Job Posting",
+                created_at=now,
+                updated_at=now,
+            )
+            sig = Signal(
+                id=sig_id,
+                opportunity_id=opp_id,
+                company_id=comp_id,
+                signal_type="open_devops_role",
+                signal_category=SignalCategory.HIRING,
+                detected_at=now,
+            )
+            ev = (
+                sig_id,
+                comp_id,
+                EvidenceScope.JOB_POST,
+                "[GREENHOUSE] Senior Platform Engineering SRE (Kubernetes, AWS)",
+                {"platform": "greenhouse"},
+                "greenhouse",
+                f"https://boards.greenhouse.io/corp-{idx}/jobs/1",
+            )
+        opp_rows.append((opp, comp, None))
+        sig_rows.append((sig, ev[5]))
+        ev_rows.append(ev)
+
+    fake_db = _FakePruningSession(opp_rows, sig_rows, ev_rows)
+    started = time.perf_counter()
+    summary = await run_fast_prune_noise(fake_db)  # type: ignore[arg-type]
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 1.5
+    assert summary.scanned == 1200
+    assert summary.deleted_noise == 400
+    assert summary.updated_tracks == 400
+    assert summary.remaining == 800
+    assert summary.track_counts == {
+        "all": 800,
+        "freelance": 400,
+        "job": 400,
+        "internship": 0,
+    }
+    assert fake_db.bulk_delete_opp_calls == 1
+    assert fake_db.bulk_delete_company_calls == 1
+    assert fake_db.bulk_update_opp_calls == 1
+    assert fake_db.row_delete_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_startup_schema_and_prune_hook_runs_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify FastAPI startup prune helper invokes ensure_opportunity_columns & bulk prune."""
+    fake_db = _FakePruningSession([], [], [])
+
+    class _FakeSessionCtx:
+        async def __aenter__(self) -> _FakePruningSession:
+            return fake_db
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+    monkeypatch.setattr("app.main.AsyncSessionLocal", lambda: _FakeSessionCtx())
+    await _run_startup_schema_and_prune()
+

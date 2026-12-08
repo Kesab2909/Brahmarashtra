@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from app.connectors.base import RawSignalPayload
 
 NOISE_REJECT = "NOISE_REJECT"
@@ -690,3 +694,271 @@ def classify_existing_opportunity(
             if c.track == track_pref:
                 return c
     return valid[0]
+
+
+_BULK_CHUNK_SIZE = 5000
+
+
+@dataclass(frozen=True, slots=True)
+class PruneNoiseSummary:
+    """Result summary from fast batched SQL noise pruning and track backfill."""
+
+    scanned: int
+    deleted_noise: int
+    updated_tracks: int
+    remaining: int
+    track_counts: dict[str, int]
+    deleted_reasons: dict[str, int]
+
+
+def _chunks(items: Sequence[uuid.UUID], size: int = _BULK_CHUNK_SIZE) -> Iterable[list[uuid.UUID]]:
+    for start in range(0, len(items), size):
+        yield list(items[start : start + size])
+
+
+async def ensure_opportunity_columns(db: AsyncSession) -> None:
+    """Safely ensure opportunity_type and signal_reason columns exist on PostgreSQL."""
+    from sqlalchemy import text
+
+    bind = getattr(db, "bind", None)
+    if bind is None and hasattr(db, "get_bind"):
+        with suppress(Exception):
+            bind = db.get_bind()
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+    if dialect_name != "postgresql":
+        return
+
+    existing_cols = set(
+        (
+            await db.scalars(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'opportunities' "
+                    "AND column_name IN ('opportunity_type', 'signal_reason')"
+                )
+            )
+        ).all()
+    )
+    if {"opportunity_type", "signal_reason"}.issubset(existing_cols):
+        return
+
+    await db.execute(
+        text(
+            "ALTER TABLE opportunities "
+            "ADD COLUMN IF NOT EXISTS opportunity_type VARCHAR(32) NOT NULL DEFAULT 'job'"
+        )
+    )
+    await db.execute(
+        text(
+            "ALTER TABLE opportunities "
+            "ADD COLUMN IF NOT EXISTS signal_reason VARCHAR(128)"
+        )
+    )
+    await db.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_opportunities_opportunity_type "
+            "ON opportunities (opportunity_type)"
+        )
+    )
+    await db.commit()
+
+
+async def run_fast_prune_noise(db: AsyncSession) -> PruneNoiseSummary:
+    """Eager-load opportunities, classify in memory, and apply bulk DELETE/UPDATE SQL."""
+    from sqlalchemy import delete, select, update
+    from sqlalchemy.orm import selectinload
+
+    from app.db.models import Company, Evidence, Opportunity, Signal
+    from app.services.channel_resolver import SignalEvidenceMeta, derive_opportunity_channel
+
+    await ensure_opportunity_columns(db)
+
+    opps = list(
+        (
+            await db.scalars(
+                select(Opportunity).options(
+                    selectinload(Opportunity.company)
+                    .selectinload(Company.evidence_items)
+                    .selectinload(Evidence.source),
+                    selectinload(Opportunity.channel),
+                    selectinload(Opportunity.signals).selectinload(Signal.source),
+                    selectinload(Opportunity.signals)
+                    .selectinload(Signal.evidence_items)
+                    .selectinload(Evidence.source),
+                )
+            )
+        ).all()
+    )
+
+    delete_opp_ids: list[uuid.UUID] = []
+    deleted_reasons: dict[str, int] = {}
+    affected_company_ids: set[uuid.UUID] = set()
+    surviving_company_ids: set[uuid.UUID] = set()
+    updates_by_key: dict[tuple[str, str | None], list[uuid.UUID]] = {}
+    updated_tracks = 0
+    track_counts: dict[str, int] = {
+        "all": 0,
+        "freelance": 0,
+        "job": 0,
+        "internship": 0,
+    }
+
+    for opp in opps:
+        company = opp.company
+        if company is None:
+            delete_opp_ids.append(opp.id)
+            deleted_reasons["missing_company"] = deleted_reasons.get("missing_company", 0) + 1
+            continue
+
+        opp_signals = list(opp.signals or [])
+        sig_ids_seen: set[uuid.UUID] = set()
+        sig_meta: list[SignalEvidenceMeta] = []
+        opp_sigs_tuples: list[tuple[str, str, str | None]] = []
+        opp_evs_tuples: list[tuple[str, str, dict[str, Any] | None, str | None, str | None]] = []
+
+        for sig in opp_signals:
+            sig_ids_seen.add(sig.id)
+            sig_src = sig.source.name if sig.source is not None else None
+            sig_cat_val = (
+                sig.signal_category.value
+                if hasattr(sig.signal_category, "value")
+                else str(sig.signal_category)
+            )
+            opp_sigs_tuples.append((sig.signal_type, sig_cat_val, sig_src))
+
+            linked_evs = list(sig.evidence_items or [])
+            if linked_evs:
+                for ev in linked_evs:
+                    ev_src = ev.source.name if ev.source is not None else None
+                    scope_val = (
+                        ev.evidence_scope.value
+                        if hasattr(ev.evidence_scope, "value")
+                        else str(ev.evidence_scope)
+                    )
+                    opp_evs_tuples.append(
+                        (scope_val, ev.raw_excerpt or "", ev.structured_data, ev_src, ev.source_url)
+                    )
+                    sig_meta.append(
+                        SignalEvidenceMeta(
+                            signal_type=sig.signal_type,
+                            detected_at=sig.detected_at,
+                            signal_source_name=sig_src,
+                            evidence_source_name=ev_src,
+                            source_url=ev.source_url,
+                            structured_data=ev.structured_data,
+                        )
+                    )
+            else:
+                sig_meta.append(
+                    SignalEvidenceMeta(
+                        signal_type=sig.signal_type,
+                        detected_at=sig.detected_at,
+                        signal_source_name=sig_src,
+                        evidence_source_name=None,
+                        source_url=None,
+                        structured_data=None,
+                    )
+                )
+
+        extra_meta: list[SignalEvidenceMeta] = []
+        company_evs = list(company.evidence_items or [])
+        for ev in company_evs:
+            if ev.signal_id in sig_ids_seen:
+                continue
+            ev_src = ev.source.name if ev.source is not None else None
+            extra_meta.append(
+                SignalEvidenceMeta(
+                    signal_type=None,
+                    detected_at=None,
+                    signal_source_name=None,
+                    evidence_source_name=ev_src,
+                    source_url=ev.source_url,
+                    structured_data=ev.structured_data,
+                )
+            )
+            if not opp_evs_tuples:
+                scope_val = (
+                    ev.evidence_scope.value
+                    if hasattr(ev.evidence_scope, "value")
+                    else str(ev.evidence_scope)
+                )
+                opp_evs_tuples.append(
+                    (scope_val, ev.raw_excerpt or "", ev.structured_data, ev_src, ev.source_url)
+                )
+
+        channel_code = opp.channel.code if opp.channel is not None else None
+        ch_slug, _ch_label = derive_opportunity_channel(
+            signals_meta=sig_meta,
+            extra_evidence_meta=extra_meta,
+            canonical_domain=company.canonical_domain,
+            tech_stack=company.tech_stack,
+            state=opp.state,
+            fit_score=opp.fit_score,
+            tech_score=opp.tech_score,
+            channel_code=channel_code,
+        )
+        opp_state_val = opp.state.value if hasattr(opp.state, "value") else str(opp.state)
+        intent = classify_existing_opportunity(
+            company_name=company.name,
+            opportunity_state=opp_state_val,
+            signals=opp_sigs_tuples,
+            evidences=opp_evs_tuples,
+            channel_slug=ch_slug,
+        )
+
+        if intent.is_rejected:
+            reason = intent.reject_reason or "noise_reject"
+            deleted_reasons[reason] = deleted_reasons.get(reason, 0) + 1
+            delete_opp_ids.append(opp.id)
+            affected_company_ids.add(company.id)
+        else:
+            surviving_company_ids.add(company.id)
+            track_counts["all"] += 1
+            track_counts[intent.track] = track_counts.get(intent.track, 0) + 1
+
+            curr_track = getattr(opp, "opportunity_type", None)
+            curr_reason = getattr(opp, "signal_reason", None)
+            target_reason = intent.signal_reason or curr_reason
+            if curr_track != intent.track or curr_reason != target_reason:
+                updated_tracks += 1
+                updates_by_key.setdefault((intent.track, target_reason), []).append(opp.id)
+
+    if delete_opp_ids:
+        for chunk in _chunks(delete_opp_ids):
+            await db.execute(delete(Opportunity).where(Opportunity.id.in_(chunk)))
+
+        orphan_candidates = list(affected_company_ids - surviving_company_ids)
+        if orphan_candidates:
+            remaining_cids: set[uuid.UUID] = set()
+            for chunk in _chunks(orphan_candidates):
+                rem = (
+                    await db.scalars(
+                        select(Opportunity.company_id)
+                        .where(Opportunity.company_id.in_(chunk))
+                        .distinct()
+                    )
+                ).all()
+                remaining_cids.update(rem)
+            to_delete_cids = [cid for cid in orphan_candidates if cid not in remaining_cids]
+            for chunk in _chunks(to_delete_cids):
+                await db.execute(delete(Company).where(Company.id.in_(chunk)))
+
+    for (track, reason), opp_id_list in updates_by_key.items():
+        for chunk in _chunks(opp_id_list):
+            await db.execute(
+                update(Opportunity)
+                .where(Opportunity.id.in_(chunk))
+                .values(opportunity_type=track, signal_reason=reason)
+            )
+
+    if delete_opp_ids or updates_by_key:
+        await db.commit()
+
+    return PruneNoiseSummary(
+        scanned=len(opps),
+        deleted_noise=len(delete_opp_ids),
+        updated_tracks=updated_tracks,
+        remaining=track_counts["all"],
+        track_counts=track_counts,
+        deleted_reasons=deleted_reasons,
+    )

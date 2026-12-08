@@ -46,7 +46,7 @@ from app.services.followup_engine import (
 )
 from app.services.intent_filter import (
     VALID_OPPORTUNITY_TRACKS,
-    classify_existing_opportunity,
+    run_fast_prune_noise,
 )
 
 router = APIRouter(
@@ -777,126 +777,14 @@ async def prune_noise_opportunities(
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> PruneNoiseResponse:
     """Retroactively classify existing opportunities, purge NOISE_REJECT, and backfill tracks."""
-    rows = list(
-        (
-            await db.execute(
-                select(Opportunity, Company, AcquisitionChannel.code)
-                .join(Company, Opportunity.company_id == Company.id)
-                .outerjoin(AcquisitionChannel, Opportunity.channel_id == AcquisitionChannel.id)
-            )
-        ).all()
-    )
-    classifications, _ = await _classify_opportunities(db, rows)
-
-    opp_ids = [opp.id for opp, _, _ in rows]
-    company_ids = list({comp.id for _, comp, _ in rows})
-
-    sig_by_opp: dict[uuid.UUID, list[tuple[str, str, str | None, uuid.UUID]]] = {}
-    ev_by_signal: dict[
-        uuid.UUID, list[tuple[str, str, dict[str, Any] | None, str | None, str | None]]
-    ] = {}
-    ev_by_company: dict[
-        uuid.UUID, list[tuple[str, str, dict[str, Any] | None, str | None, str | None]]
-    ] = {}
-
-    if opp_ids:
-        sig_rows = (
-            await db.execute(
-                select(Signal, Source.name)
-                .outerjoin(Source, Signal.source_id == Source.id)
-                .where(Signal.opportunity_id.in_(opp_ids))
-            )
-        ).all()
-        for sig, src_name in sig_rows:
-            if sig.opportunity_id is not None:
-                sig_by_opp.setdefault(sig.opportunity_id, []).append(
-                    (sig.signal_type, sig.signal_category.value, src_name, sig.id)
-                )
-
-        ev_rows = (
-            await db.execute(
-                select(
-                    Evidence.signal_id,
-                    Evidence.company_id,
-                    Evidence.evidence_scope,
-                    Evidence.raw_excerpt,
-                    Evidence.structured_data,
-                    Source.name,
-                    Evidence.source_url,
-                )
-                .outerjoin(Source, Evidence.source_id == Source.id)
-                .where(Evidence.company_id.in_(company_ids))
-            )
-        ).all()
-        for sig_id, comp_id, ev_scope, raw_excerpt, sdata, ev_src_name, ev_url in ev_rows:
-            scope_val = ev_scope.value if hasattr(ev_scope, "value") else str(ev_scope)
-            item = (scope_val, raw_excerpt or "", sdata, ev_src_name, ev_url)
-            if sig_id is not None:
-                ev_by_signal.setdefault(sig_id, []).append(item)
-            if comp_id is not None:
-                ev_by_company.setdefault(comp_id, []).append(item)
-
-    deleted_noise = 0
-    updated_tracks = 0
-    deleted_reasons: dict[str, int] = {}
-    surviving_rows: list[tuple[Opportunity, Company, str | None]] = []
-    affected_companies: dict[uuid.UUID, Company] = {}
-
-    for opp, company, channel_code in rows:
-        opp_sigs = sig_by_opp.get(opp.id, [])
-        opp_evs: list[tuple[str, str, dict[str, Any] | None, str | None, str | None]] = []
-        for _st, _sc, _sn, sig_id in opp_sigs:
-            opp_evs.extend(ev_by_signal.get(sig_id, []))
-        if not opp_evs:
-            opp_evs = ev_by_company.get(company.id, [])
-
-        ch_slug = classifications.get(opp.id, ("direct", "Direct", opp.created_at))[0]
-        opp_state_val = opp.state.value if hasattr(opp.state, "value") else str(opp.state)
-        intent = classify_existing_opportunity(
-            company_name=company.name,
-            opportunity_state=opp_state_val,
-            signals=[(st, sc, sn) for st, sc, sn, _ in opp_sigs],
-            evidences=opp_evs,
-            channel_slug=ch_slug,
-        )
-        if intent.is_rejected:
-            reason = intent.reject_reason or "noise_reject"
-            deleted_reasons[reason] = deleted_reasons.get(reason, 0) + 1
-            deleted_noise += 1
-            affected_companies[company.id] = company
-            await db.delete(opp)
-        else:
-            changed = False
-            if getattr(opp, "opportunity_type", None) != intent.track:
-                opp.opportunity_type = intent.track
-                changed = True
-            if intent.signal_reason and getattr(opp, "signal_reason", None) != intent.signal_reason:
-                opp.signal_reason = intent.signal_reason
-                changed = True
-            if changed:
-                updated_tracks += 1
-            surviving_rows.append((opp, company, channel_code))
-
-    if deleted_noise > 0:
-        await db.flush()
-        surviving_company_ids = {comp.id for _o, comp, _c in surviving_rows}
-        for comp_id, comp in affected_companies.items():
-            if comp_id in surviving_company_ids:
-                continue
-            rem_count = await db.scalar(
-                select(func.count(Opportunity.id)).where(Opportunity.company_id == comp_id)
-            )
-            if not rem_count:
-                await db.delete(comp)
-
-    await db.commit()
+    summary = await run_fast_prune_noise(db)
     return PruneNoiseResponse(
-        scanned=len(rows),
-        deleted_noise=deleted_noise,
-        updated_tracks=updated_tracks,
-        remaining=len(surviving_rows),
-        track_counts=_compute_track_counts(surviving_rows),
-        deleted_reasons=deleted_reasons,
+        scanned=summary.scanned,
+        deleted_noise=summary.deleted_noise,
+        updated_tracks=summary.updated_tracks,
+        remaining=summary.remaining,
+        track_counts=summary.track_counts,
+        deleted_reasons=summary.deleted_reasons,
     )
 
 

@@ -20,13 +20,14 @@ from app.api.metrics import router as metrics_router
 from app.api.opportunities import router as opportunities_router
 from app.api.outreach import router as outreach_router
 from app.config import settings
-from app.db.session import engine, get_db
+from app.db.session import AsyncSessionLocal, engine, get_db
 from app.observability import (
     configure_logging,
     init_sentry,
     request_id_ctx,
     sanitize_request_id,
 )
+from app.services.intent_filter import ensure_opportunity_columns, run_fast_prune_noise
 from app.workers.scheduler import (
     create_scheduler,
     enqueue_startup_sync_jobs,
@@ -46,13 +47,33 @@ async def _run_startup_sync() -> None:
         logger.exception("startup_sync_enqueue_failed")
 
 
+async def _run_startup_schema_and_prune() -> None:
+    """Safely ensure opportunity track columns exist and purge legacy noise once on startup."""
+    try:
+        async with AsyncSessionLocal() as db:
+            await ensure_opportunity_columns(db)
+            summary = await run_fast_prune_noise(db)
+        logger.info(
+            "startup_noise_prune_completed",
+            extra={
+                "scanned": summary.scanned,
+                "deleted_noise": summary.deleted_noise,
+                "updated_tracks": summary.updated_tracks,
+                "remaining": summary.remaining,
+            },
+        )
+    except Exception:
+        logger.exception("startup_noise_prune_failed")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Manage APScheduler, immediate startup sync, SKIP LOCKED worker, and DB lifecycle."""
+    """Manage APScheduler, startup sync/prune, SKIP LOCKED worker, and DB lifecycle."""
     scheduler = None
     stop_event: asyncio.Event | None = None
     worker_task: asyncio.Task[None] | None = None
     startup_sync_task: asyncio.Task[None] | None = None
+    startup_prune_task: asyncio.Task[None] | None = None
 
     if settings.ENVIRONMENT.lower() != "test":
         stop_event = asyncio.Event()
@@ -62,13 +83,14 @@ async def lifespan(_app: FastAPI):
             worker_loop(stop_event, poll_interval=3600.0)
         )
         startup_sync_task = asyncio.create_task(_run_startup_sync())
+        startup_prune_task = asyncio.create_task(_run_startup_schema_and_prune())
 
     try:
         yield
     finally:
         if stop_event is not None:
             stop_event.set()
-        for task in (startup_sync_task, worker_task):
+        for task in (startup_prune_task, startup_sync_task, worker_task):
             if task is not None:
                 task.cancel()
                 with suppress(asyncio.CancelledError):

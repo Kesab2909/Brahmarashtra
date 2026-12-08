@@ -97,9 +97,13 @@ function formatErrorMessage(status: number, detail: unknown): string {
   return `Request failed with HTTP ${status}`;
 }
 
-async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
-  if (!headers.has("Content-Type") && init.body !== undefined) {
+async function apiFetch<T>(
+  path: string,
+  init: RequestInit & { timeoutMs?: number } = {},
+): Promise<T> {
+  const { timeoutMs = 30_000, signal: externalSignal, ...fetchInit } = init;
+  const headers = new Headers(fetchInit.headers);
+  if (!headers.has("Content-Type") && fetchInit.body !== undefined) {
     headers.set("Content-Type", "application/json");
   }
   const token = getOperatorToken();
@@ -107,12 +111,46 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set("X-Operator-Token", token);
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...init,
-    headers,
-    credentials: "include",
-    cache: "no-store",
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...fetchInit,
+      headers,
+      credentials: "include",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(
+        408,
+        `Request timed out after ${Math.round(timeoutMs / 1000)}s. Please try again.`,
+      );
+    }
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
 
   if (response.status === 401) {
     unauthorizedListeners.forEach((listener) => listener());
@@ -228,6 +266,7 @@ export async function suppressCompany(
 export async function pruneOpportunityNoise(): Promise<PruneNoiseResponse> {
   return apiFetch<PruneNoiseResponse>("/opportunities/prune-noise", {
     method: "POST",
+    timeoutMs: 30_000,
   });
 }
 
