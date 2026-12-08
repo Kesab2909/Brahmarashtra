@@ -14,6 +14,7 @@ from app.connectors.github_advisories import GitHubAdvisoriesConnector
 from app.connectors.github_intel import GitHubIntelConnector
 from app.connectors.github_issues import GitHubIssuesConnector
 from app.connectors.hiring_ats import HiringAtsConnector, derive_candidate_slugs
+from app.connectors.intent_communities import IntentCommunitiesConnector
 from app.connectors.job_boards import (
     DevoZoneConnector,
     FoorillaConnector,
@@ -47,6 +48,7 @@ CONNECTOR_FACTORIES: dict[str, type[BaseConnector]] = {
     "github_issues": GitHubIssuesConnector,
     "himalayas": HimalayasConnector,
     "hiring_ats": HiringAtsConnector,
+    "intent_communities": IntentCommunitiesConnector,
     "launch_radar": LaunchRadarConnector,
     "lobsters": LobstersConnector,
     "marketplace_imap": MarketplaceImapConnector,

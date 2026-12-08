@@ -76,6 +76,11 @@ KNOWN_CHANNEL_LABELS: dict[str, str] = {
     "sprinto": "Sprinto",
     "aws_partners": "AWS Partners",
     "clutch": "Clutch",
+    "freelancer": "Freelancer",
+    "stackoverflow": "Stack Overflow",
+    "serverfault": "Server Fault",
+    "devto": "Dev.to",
+    "producthunt": "Product Hunt",
 }
 
 _SOURCE_ALIASES: dict[str, str] = {

@@ -73,6 +73,7 @@ FREELANCE_PLATFORMS: frozenset[str] = frozenset(
         "peopleperhour",
         "bark",
         "kolabtree",
+        "freelancer",
     }
 )
 
@@ -126,6 +127,15 @@ TRACK_B_REMEDIATION_SIGNAL_TYPES: frozenset[str] = frozenset(
         "github_remediation_runtime_sandbox",
         "github_remediation_pitr_pain",
         "github_remediation_k8s_tf_pain",
+    }
+)
+
+INTENT_COMMUNITY_SIGNAL_TYPES: frozenset[str] = frozenset(
+    {
+        "qa_error_pain",
+        "cloud_qa_troubleshooting",
+        "security_review_intent",
+        "producthunt_b2b_launch",
     }
 )
 
@@ -467,7 +477,8 @@ def classify_intent(
     )
 
     has_buyer_intent = bool(_BUYER_HIRING_RE.search(full_text))
-    if not is_verified_board:
+    is_intent_community = sig_type in INTENT_COMMUNITY_SIGNAL_TYPES
+    if not is_verified_board and not is_intent_community:
         if is_track_b_issue:
             if not (has_buyer_intent or _TRACK_B_REMEDIATION_INTENT_RE.search(full_text)):
                 return IntentClassification(
@@ -515,6 +526,7 @@ def classify_intent(
         is_freelance_platform
         or bool(_FREELANCE_CONTRACT_RE.search(full_text))
         or is_track_b_issue
+        or is_intent_community
         or (
             not is_ats_or_job_board
             and bool(_FREELANCE_DOMAIN_FOCUS_RE.search(full_text))

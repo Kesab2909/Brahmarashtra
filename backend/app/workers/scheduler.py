@@ -20,6 +20,7 @@ from app.connectors.github_advisories import GitHubAdvisoriesConnector
 from app.connectors.github_intel import GitHubIntelConnector
 from app.connectors.github_issues import GitHubIssuesConnector
 from app.connectors.hiring_ats import HiringAtsConnector, derive_candidate_slugs
+from app.connectors.intent_communities import IntentCommunitiesConnector
 from app.connectors.job_boards import (
     DevoZoneConnector,
     FoorillaConnector,
@@ -76,6 +77,7 @@ _STATIC_CONNECTORS: dict[str, type[BaseConnector]] = {
     "foorilla": FoorillaConnector,
     "remoterocketship": RemoteRocketshipConnector,
     "stealth_marketplaces": StealthMarketplacesConnector,
+    "intent_communities": IntentCommunitiesConnector,
 }
 
 
@@ -251,6 +253,7 @@ _PUBLIC_BOARD_CONNECTORS: tuple[str, ...] = (
     "foorilla",
     "remoterocketship",
     "stealth_marketplaces",
+    "intent_communities",
 )
 
 

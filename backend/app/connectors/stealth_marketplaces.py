@@ -281,6 +281,7 @@ FREELANCE_BOARD_CONFIGS: tuple[tuple[str, str], ...] = (
     ("contra", "https://contra.com/discover/projects?q={q}"),
     ("bark", "https://www.bark.com/en/us/s/?q={q}"),
     ("clutch", "https://clutch.co/it-services/cybersecurity?q={q}"),
+    ("freelancer", "https://www.freelancer.com/jobs/?keyword={q}"),
 )
 
 JOB_BOARD_SEARCH_CONFIGS: tuple[tuple[str, str], ...] = (
@@ -308,6 +309,58 @@ query marketplaceJobPostingsSearch($marketPlaceJobFilter: MarketplaceJobPostings
   }
 }
 """
+
+
+_PAYMENT_VERIFIED_RE = re.compile(
+    r"\b(?:payment\s+verified|verified\s+payment|payment\s+method\s+verified|"
+    r"verified\s+client|deposit\s+made)\b",
+    re.IGNORECASE,
+)
+_BUDGET_RE = re.compile(
+    r"(?:(?:\$|€|£)\s?\d[\d,]*(?:\.\d+)?(?:\s*[-–]\s*(?:\$|€|£)?\s?\d[\d,]*(?:\.\d+)?)?"
+    r"(?:\s*/\s*(?:hr|hour|day|mo))?|\bbudget\s*[:\-]?\s*(?:\$|€|£)?\s?\d[\d,]*)",
+    re.IGNORECASE,
+)
+
+
+def extract_payment_and_budget_metadata(
+    text: str,
+    *,
+    amount: Any = None,
+    client_info: dict[str, Any] | None = None,
+    base_score: float = 70.0,
+) -> tuple[dict[str, Any], float]:
+    """Extract payment_verified & budget indicators and compute boosted match_score."""
+    payment_verified = bool(_PAYMENT_VERIFIED_RE.search(text or ""))
+    if isinstance(client_info, dict):
+        ver_status = str(client_info.get("verificationStatus") or "").strip().lower()
+        total_spent_obj = client_info.get("totalSpent")
+        spent_val = (
+            float(total_spent_obj.get("amount") or 0)
+            if isinstance(total_spent_obj, dict)
+            else 0.0
+        )
+        if ver_status == "verified" or bool(client_info.get("paymentVerified")) or spent_val > 0:
+            payment_verified = True
+
+    budget: str | None = None
+    if isinstance(amount, dict) and amount.get("amount"):
+        curr = str(amount.get("currencyCode") or "USD").strip()
+        budget = f"{amount['amount']} {curr}"
+    else:
+        m = _BUDGET_RE.search(text or "")
+        if m:
+            budget = m.group(0).strip()
+
+    boost = (15.0 if payment_verified else 0.0) + (10.0 if budget else 0.0)
+    match_score = min(100.0, round(base_score + boost, 2))
+    raw_metadata: dict[str, Any] = {
+        "payment_verified": payment_verified,
+        "budget": budget,
+        "has_budget": bool(budget),
+        "match_score_boost": boost,
+    }
+    return raw_metadata, match_score
 
 
 def _matches_core_stack(text: str) -> bool:
@@ -740,6 +793,11 @@ class StealthMarketplacesConnector(BaseConnector):
                     for s in (node.get("skills") or [])
                     if isinstance(s, dict) and s.get("name")
                 ]
+                raw_meta, match_score = extract_payment_and_budget_metadata(
+                    f"{title} {desc}",
+                    amount=node.get("amount"),
+                    client_info=node.get("client"),
+                )
                 raw = RawSignalPayload(
                     source_name="upwork",
                     external_id=f"upwork:{job_id}",
@@ -758,6 +816,10 @@ class StealthMarketplacesConnector(BaseConnector):
                         "description": desc[:1000],
                         "skills": skills,
                         "keyword": kw,
+                        "payment_verified": raw_meta["payment_verified"],
+                        "budget": raw_meta["budget"],
+                        "match_score": match_score,
+                        "raw_metadata": raw_meta,
                     },
                     captured_at=posted_at,
                 )
@@ -819,6 +881,7 @@ class StealthMarketplacesConnector(BaseConnector):
                 if track == "freelance"
                 else "open_devops_security_role"
             )
+            raw_meta, match_score = extract_payment_and_budget_metadata(f"{title} {body_text}")
             raw = RawSignalPayload(
                 source_name=platform,
                 external_id=f"{platform}:{hash((full_url, idx)) & 0xFFFFFFFF}",
@@ -835,6 +898,10 @@ class StealthMarketplacesConnector(BaseConnector):
                     "opportunity_type": track,
                     "job_title": title,
                     "description": body_text[:800],
+                    "payment_verified": raw_meta["payment_verified"],
+                    "budget": raw_meta["budget"],
+                    "match_score": match_score,
+                    "raw_metadata": raw_meta,
                 },
                 captured_at=now,
             )
