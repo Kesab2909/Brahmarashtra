@@ -270,6 +270,13 @@ export async function pruneOpportunityNoise(): Promise<PruneNoiseResponse> {
   });
 }
 
+export async function runDiscoverySweep(): Promise<{ status: string; message: string }> {
+  return apiFetch<{ status: string; message: string }>("/opportunities/run-discovery", {
+    method: "POST",
+    timeoutMs: 30_000,
+  });
+}
+
 export async function fetchOutreachQueue(): Promise<OutreachQueueItem[]> {
   return apiFetch<OutreachQueueItem[]>("/outreach/queue");
 }

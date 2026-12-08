@@ -641,8 +641,14 @@ async def score_opportunity(
     sniper_evidences = [
         ev
         for ev in evidences
-        if ev.structured_data.get("sniper_tier") == "<5m_SNIPER"
-        or ev.structured_data.get("speed_priority") == "<5m_SNIPER"
+        if (
+            ev.structured_data.get("sniper_tier") == "<5m_SNIPER"
+            or ev.structured_data.get("speed_priority") == "<5m_SNIPER"
+        )
+        and str(
+            ev.structured_data.get("platform") or ev.structured_data.get("channel") or ""
+        ).lower()
+        not in {"reddit", "hacker_news", "f5bot_reddit", "f5bot_hn", "hn_algolia"}
     ]
     if (
         not breakdown.is_disqualified
@@ -939,6 +945,114 @@ async def score_opportunity(
                 f"demo={breakdown.recommended_demo_module}."
             ),
         )
+
+    _forum_channels = {"reddit", "hacker_news", "f5bot_reddit", "f5bot_hn", "hn_algolia"}
+    _direct_buyer_channels = {
+        "upwork",
+        "peopleperhour",
+        "freelancer",
+        "contra",
+        "codeur",
+        "github",
+        "github_intel",
+        "trust_center",
+        "funding_intel",
+        "stackoverflow",
+        "serverfault",
+    }
+    ev_channels = {
+        str(ev.structured_data.get("channel") or ev.structured_data.get("platform") or "").lower()
+        for ev in evidences
+        if isinstance(ev.structured_data, dict)
+    }
+    has_explicit_budget = any(
+        isinstance(ev.structured_data, dict)
+        and (
+            bool(ev.structured_data.get("budget_hint"))
+            or bool(ev.structured_data.get("budget"))
+            or bool((ev.structured_data.get("raw_metadata") or {}).get("has_budget"))
+        )
+        for ev in evidences
+    )
+    has_verified_domain = bool(
+        company.canonical_domain
+        and not company.canonical_domain.startswith(("unverified:", "github-org:"))
+    )
+    is_vciso_role = any(sig.signal_type == "vciso_contractor_role" for sig in signals)
+    is_direct_buyer = bool(ev_channels & _direct_buyer_channels) or is_vciso_role
+    is_generic_forum = (
+        bool(ev_channels & _forum_channels)
+        and not is_direct_buyer
+        and not has_explicit_budget
+        and not has_verified_domain
+    )
+
+    if not is_disqualified and not breakdown.is_disqualified:
+        if is_direct_buyer:
+            direct_floor = 78.0
+            if any(
+                isinstance(ev.structured_data, dict)
+                and (
+                    ev.structured_data.get("payment_verified")
+                    or (ev.structured_data.get("raw_metadata") or {}).get("payment_verified")
+                )
+                for ev in evidences
+            ):
+                direct_floor += 6.0
+            if has_explicit_budget:
+                direct_floor += 4.0
+            if any(
+                isinstance(ev.structured_data, dict)
+                and (
+                    ev.structured_data.get("urgency") == "high"
+                    or (ev.structured_data.get("raw_metadata") or {}).get("urgency") == "high"
+                )
+                for ev in evidences
+            ):
+                direct_floor += 4.0
+            if bool(ev_channels & {"trust_center", "funding_intel"}) or is_vciso_role:
+                direct_floor += 4.0
+            direct_total = min(100.0, max(breakdown.total_score, direct_floor))
+            direct_tier = classify_priority_tier(direct_total, is_disqualified=False)
+            breakdown = ScoreBreakdown(
+                fit_score=breakdown.fit_score,
+                tech_score=breakdown.tech_score,
+                intent_score=max(breakdown.intent_score, 75.0),
+                urgency_score=breakdown.urgency_score,
+                contact_score=breakdown.contact_score,
+                stacking_bonus=breakdown.stacking_bonus,
+                total_score=direct_total,
+                priority_tier=direct_tier,
+                is_disqualified=False,
+                disqualification_reason=None,
+                recommended_demo_module=breakdown.recommended_demo_module,
+                score_explanation=(
+                    f"Tier {direct_tier.value} (total={direct_total:.2f}, DIRECT_BUYER): "
+                    f"direct buyer channel ({', '.join(sorted(ev_channels)) or 'vciso'}); "
+                    f"demo={breakdown.recommended_demo_module}."
+                ),
+            )
+        elif is_generic_forum and breakdown.total_score > 58.0:
+            capped_total = 58.0
+            capped_tier = classify_priority_tier(capped_total, is_disqualified=False)
+            breakdown = ScoreBreakdown(
+                fit_score=breakdown.fit_score,
+                tech_score=breakdown.tech_score,
+                intent_score=breakdown.intent_score,
+                urgency_score=breakdown.urgency_score,
+                contact_score=breakdown.contact_score,
+                stacking_bonus=breakdown.stacking_bonus,
+                total_score=capped_total,
+                priority_tier=capped_tier,
+                is_disqualified=False,
+                disqualification_reason=None,
+                recommended_demo_module=breakdown.recommended_demo_module,
+                score_explanation=(
+                    f"Tier {capped_tier.value} (total={capped_total:.2f}, FORUM_CAP<=58): "
+                    f"generic forum post ({', '.join(sorted(ev_channels))}) capped to Tier B; "
+                    f"demo={breakdown.recommended_demo_module}."
+                ),
+            )
 
     if is_disqualified:
         company.is_disqualified = True

@@ -824,6 +824,13 @@ async def list_opportunity_channels(
     )
 
 
+class RunDiscoveryResponse(BaseModel):
+    """Response payload when triggering an on-demand discovery sweep."""
+
+    status: str
+    message: str
+
+
 @router.post("/opportunities/prune-noise", response_model=PruneNoiseResponse)
 async def prune_noise_opportunities(
     db: Annotated[AsyncSession, Depends(get_db)],
@@ -837,6 +844,18 @@ async def prune_noise_opportunities(
         remaining=summary.remaining,
         track_counts=summary.track_counts,
         deleted_reasons=summary.deleted_reasons,
+    )
+
+
+@router.post("/opportunities/run-discovery", response_model=RunDiscoveryResponse)
+async def trigger_discovery_sweep() -> RunDiscoveryResponse:
+    """Enqueue an immediate discovery sweep across all configured connectors."""
+    from app.workers.scheduler import enqueue_startup_sync_jobs
+
+    await enqueue_startup_sync_jobs()
+    return RunDiscoveryResponse(
+        status="queued",
+        message="Discovery sweep queued across all connectors.",
     )
 
 

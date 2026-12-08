@@ -10,6 +10,7 @@ import {
   ExternalLink,
   Eye,
   FileCode2,
+  Radar,
   Search,
   Sparkles,
   Trash2,
@@ -34,6 +35,7 @@ import {
   fetchOpportunityDetail,
   generateOutreach,
   pruneOpportunityNoise,
+  runDiscoverySweep,
   suppressCompany,
 } from "@/lib/api";
 import type {
@@ -268,6 +270,7 @@ function OpportunityFeedContent() {
   const [channelLabels, setChannelLabels] = useState<Record<string, string>>({});
   const [availableDates, setAvailableDates] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [runningDiscovery, setRunningDiscovery] = useState(false);
   const [feedError, setFeedError] = useState<string | null>(null);
   const [cleaningNoise, setCleaningNoise] = useState(false);
   const [pruneNotice, setPruneNotice] = useState<{
@@ -519,6 +522,27 @@ function OpportunityFeedContent() {
     });
   }, [items]);
 
+  async function handleRunDiscovery() {
+    setRunningDiscovery(true);
+    setPruneNotice(null);
+    try {
+      const res = await runDiscoverySweep();
+      setPruneNotice({
+        type: "ok",
+        text: res.message || "Discovery sweep queued across all connectors.",
+      });
+      await loadFeed();
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Failed to run discovery.";
+      setPruneNotice({ type: "error", text: msg });
+    } finally {
+      setRunningDiscovery(false);
+    }
+  }
+
   async function handleCleanNoise() {
     setCleaningNoise(true);
     setPruneNotice(null);
@@ -644,6 +668,16 @@ function OpportunityFeedContent() {
               );
             })}
           </div>
+
+          <button
+            type="button"
+            disabled={runningDiscovery}
+            onClick={() => void handleRunDiscovery()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 text-xs font-semibold text-cyan-200 transition-colors hover:border-cyan-400/60 hover:bg-cyan-500/20 disabled:opacity-50"
+          >
+            <Radar className={`h-3.5 w-3.5 ${runningDiscovery ? "animate-spin" : ""}`} />
+            {runningDiscovery ? "Running..." : "Run Discovery"}
+          </button>
 
           <button
             type="button"
