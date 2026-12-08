@@ -531,3 +531,135 @@ async def test_github_intel_etag_caching_and_rate_limit_graceful_degradation() -
         str(p.source_url) == "https://github.com/acme/compliance/issues/77"
         for p in second_run
     )
+
+
+@pytest.mark.asyncio
+async def test_github_multi_token_rotation_and_graphql_issue_batching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GITHUB_TOKENS round-robin rotation on 429 and GraphQL ISSUE batching."""
+    import json
+    import time
+
+    from app.config import settings
+    from app.connectors.github_intel import GitHubTokenPool
+
+    monkeypatch.setattr(settings, "GITHUB_TOKENS", "pat_one, pat_two, pat_three")
+    monkeypatch.setattr(settings, "GITHUB_TOKEN", "pat_fallback")
+
+    pool = GitHubTokenPool.from_config()
+    assert pool.tokens == ["pat_one", "pat_two", "pat_three"]
+
+    now = datetime.now(UTC)
+    recent_push = (now - timedelta(days=2)).isoformat()
+    recent_issue = (now - timedelta(hours=3)).isoformat()
+    auth_headers_seen: list[str] = []
+    graphql_types_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        auth = request.headers.get("Authorization", "")
+        if "/search/" in url or "/graphql" in url:
+            auth_headers_seen.append(auth)
+
+        # Simulate pat_one exhausted on first call -> must rotate to pat_two.
+        if auth == "Bearer pat_one":
+            return httpx.Response(
+                429,
+                headers={
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(int(time.time()) + 3600),
+                },
+            )
+
+        if "/search/issues" in url:
+            return httpx.Response(
+                200,
+                headers={"X-RateLimit-Remaining": "25"},
+                json={"items": []},
+            )
+
+        if "/graphql" in url:
+            payload = json.loads(request.content.decode("utf-8"))
+            q = payload.get("query", "")
+            if "type: ISSUE" in q:
+                graphql_types_seen.append("ISSUE")
+                return httpx.Response(
+                    200,
+                    headers={"X-RateLimit-Remaining": "4990"},
+                    json={
+                        "data": {
+                            "search": {
+                                "nodes": [
+                                    {
+                                        "id": "ISSUE_GQL_1",
+                                        "number": 88,
+                                        "title": (
+                                            "Hiring freelance DevSecOps engineer for "
+                                            "GitHub Actions OIDC & Zizmor hardening"
+                                        ),
+                                        "url": "https://github.com/secscale/infra/issues/88",
+                                        "bodyText": (
+                                            "Looking for a contractor to migrate static AWS IAM "
+                                            "keys to OIDC and pin actions with SHA Pinning."
+                                        ),
+                                        "createdAt": recent_issue,
+                                        "author": {"login": "sec-cto"},
+                                        "labels": {"nodes": [{"name": "bounty"}]},
+                                        "repository": {
+                                            "nameWithOwner": "secscale/infra",
+                                            "isArchived": False,
+                                            "isFork": False,
+                                            "stargazerCount": 42,
+                                            "pushedAt": recent_push,
+                                            "owner": {"login": "secscale"},
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                )
+            graphql_types_seen.append("DISCUSSION")
+            return httpx.Response(200, json={"data": {"search": {"nodes": []}}})
+
+        if url.endswith("/repos/secscale/infra"):
+            return httpx.Response(
+                200,
+                json={
+                    "fork": False,
+                    "archived": False,
+                    "stargazers_count": 42,
+                    "pushed_at": recent_push,
+                    "homepage": "https://secscale.io",
+                    "owner": {"login": "secscale", "type": "Organization"},
+                },
+            )
+        if url.endswith("/users/secscale"):
+            return httpx.Response(
+                200, json={"login": "secscale", "type": "Organization", "name": "SecScale"}
+            )
+        if url.endswith("/users/sec-cto"):
+            return httpx.Response(
+                200, json={"login": "sec-cto", "type": "User", "email": "cto@secscale.io"}
+            )
+        if "/public_members" in url or "/contributors" in url:
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    connector = GitHubIntelConnector(
+        transport=httpx.MockTransport(handler),
+        include_advisories=False,
+    )
+    payloads = await connector.fetch_new(now - timedelta(days=7), limit=20)
+
+    assert "Bearer pat_one" in auth_headers_seen
+    assert "Bearer pat_two" in auth_headers_seen
+    assert "Bearer pat_three" in auth_headers_seen
+    assert "ISSUE" in graphql_types_seen
+
+    urls = {str(p.source_url): p for p in payloads}
+    assert "https://github.com/secscale/infra/issues/88" in urls
+    issue_payload = urls["https://github.com/secscale/infra/issues/88"]
+    assert issue_payload.domain_hint == "secscale.io"
+    assert issue_payload.structured_data["opportunity_type"] == "freelance"

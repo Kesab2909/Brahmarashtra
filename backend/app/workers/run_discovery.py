@@ -30,6 +30,7 @@ from app.connectors.launch_radar import LaunchRadarConnector
 from app.connectors.lobsters import LobstersConnector
 from app.connectors.marketplace_imap import MarketplaceImapConnector
 from app.connectors.partner_dir import PartnerDirConnector
+from app.connectors.stealth_marketplaces import StealthMarketplacesConnector
 from app.db.models import Company, Opportunity, PriorityTier
 from app.db.seed import seed_registry
 from app.db.session import AsyncSessionLocal, engine
@@ -54,6 +55,7 @@ CONNECTOR_FACTORIES: dict[str, type[BaseConnector]] = {
     "remoterocketship": RemoteRocketshipConnector,
     "remotive": RemotiveConnector,
     "startup_jobs": StartupJobsConnector,
+    "stealth_marketplaces": StealthMarketplacesConnector,
     "weworkremotely": WeWorkRemotelyConnector,
     "workatastartup": WorkAtAStartupConnector,
     "workingnomads": WorkingNomadsConnector,

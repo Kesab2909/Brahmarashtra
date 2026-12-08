@@ -1,0 +1,471 @@
+"""Unit tests for StealthMarketplacesConnector and cold Boutique /feed exclusion."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncGenerator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from app.config import settings
+from app.connectors.stealth_marketplaces import StealthMarketplacesConnector
+from app.db.models import (
+    Company,
+    Opportunity,
+    OpportunityState,
+    OpportunityStatus,
+    PriorityTier,
+    Signal,
+    SignalCategory,
+)
+from app.db.session import get_db
+from app.main import app
+
+
+@dataclass
+class _FakeResponse:
+    status_code: int
+    text: str = ""
+    json_data: Any = None
+    cookies: dict[str, str] | None = None
+
+    def json(self) -> Any:
+        if self.json_data is not None:
+            return self.json_data
+        raise ValueError("No JSON payload")
+
+
+class _FakeStealthSession:
+    """In-memory mock for curl_cffi AsyncSession."""
+
+    def __init__(
+        self,
+        routes: dict[str, list[_FakeResponse]],
+        *,
+        impersonate: str = "chrome",
+        proxies: dict[str, str] | None = None,
+        timeout: float = 25.0,
+    ) -> None:
+        self._routes = routes
+        self.impersonate = impersonate
+        self.proxies = proxies
+        self.timeout = timeout
+        self.calls: list[tuple[str, str, dict[str, str] | None, Any]] = []
+
+    async def __aenter__(self) -> _FakeStealthSession:
+        return self
+
+    async def __aexit__(self, *_args: Any) -> None:
+        return None
+
+    async def get(self, url: str, headers: dict[str, str] | None = None) -> _FakeResponse:
+        self.calls.append(("GET", url, headers, None))
+        return self._dispatch(url)
+
+    async def post(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        json: Any = None,
+    ) -> _FakeResponse:
+        self.calls.append(("POST", url, headers, json))
+        return self._dispatch(url)
+
+    def _dispatch(self, url: str) -> _FakeResponse:
+        for pattern, responses in self._routes.items():
+            if pattern in url and responses:
+                if len(responses) > 1:
+                    return responses.pop(0)
+                return responses[0]
+        return _FakeResponse(status_code=404, text="")
+
+
+@pytest.mark.asyncio
+async def test_stealth_upwork_graphql_and_retry_on_403() -> None:
+    """Verify Upwork visitor_gql_token + GraphQL search and 403/429 retry."""
+    now = datetime.now(UTC)
+    routes: dict[str, list[_FakeResponse]] = {
+        "upwork.com/nx/search/jobs/": [
+            _FakeResponse(status_code=403, text="blocked"),
+            _FakeResponse(
+                status_code=200,
+                text="<html></html>",
+                cookies={"visitor_gql_token": "tok_upwork_123"},
+            ),
+        ],
+        "upwork.com/api/graphql/v1": [
+            _FakeResponse(
+                status_code=200,
+                json_data={
+                    "data": {
+                        "marketplaceJobPostingsSearch": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": "job_991",
+                                        "ciphertext": "~01abcdef",
+                                        "title": "AWS OIDC & GitHub Actions DevSecOps Engineer",
+                                        "description": (
+                                            "Need freelance DevSecOps engineer to migrate "
+                                            "Terraform and GitHub Actions to AWS OIDC."
+                                        ),
+                                        "publishedDateTime": now.isoformat(),
+                                        "skills": [{"name": "Terraform"}, {"name": "OIDC"}],
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        ],
+    }
+    sessions: list[_FakeStealthSession] = []
+
+    def _factory(**kwargs: Any) -> _FakeStealthSession:
+        sess = _FakeStealthSession(routes, **kwargs)
+        sessions.append(sess)
+        return sess
+
+    connector = StealthMarketplacesConnector(
+        proxy_url="http://user:pass@proxy.example:8080",
+        session_factory=_factory,
+        keywords=("AWS OIDC",),
+        keywords_per_run=1,
+        ats_slugs_per_provider=1,
+        jitter_range=(0.0, 0.0),
+        max_retries=2,
+    )
+    payloads = await connector.fetch_new(now - timedelta(days=1))
+
+    assert sessions[0].impersonate == "chrome"
+    assert sessions[0].proxies == {
+        "http": "http://user:pass@proxy.example:8080",
+        "https": "http://user:pass@proxy.example:8080",
+    }
+    upwork_items = [p for p in payloads if p.source_name == "upwork"]
+    assert len(upwork_items) == 1
+    assert upwork_items[0].structured_data["opportunity_type"] == "freelance"
+    assert str(upwork_items[0].source_url) == "https://www.upwork.com/jobs/~01abcdef"
+
+    gql_posts = [c for c in sessions[0].calls if c[0] == "POST" and "graphql" in c[1]]
+    assert gql_posts and gql_posts[0][2]["Authorization"] == "Bearer tok_upwork_123"
+
+
+@pytest.mark.asyncio
+async def test_stealth_european_niche_freelance_linkedin_remotive_ats_and_lobsters() -> None:
+    """Verify freelance boards, LinkedIn Guest, Remotive, ATS JSON, and Lobsters RSS."""
+    now = datetime.now(UTC)
+    routes: dict[str, list[_FakeResponse]] = {
+        "codeur.com/projects": [
+            _FakeResponse(
+                status_code=200,
+                text="""
+                <div class="project-item">
+                  <h3><a href="/projects/4455-audit-soc2-aws">Audit SOC 2 & Terraform AWS</a></h3>
+                  <p>Recherche consultant DevSecOps pour audit Terraform et Vanta.</p>
+                </div>
+                """,
+            )
+        ],
+        "freelance.de/projekte": [
+            _FakeResponse(
+                status_code=200,
+                text="""
+                <article>
+                  <h2><a href="/projekte/9911">Kubernetes & eBPF Security Consultant</a></h2>
+                  <p>Freelance project for Kubernetes hardening and eBPF runtime security.</p>
+                </article>
+                """,
+            )
+        ],
+        (
+            "linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+            "?keywords=DevSecOps&f_TPR=r86400&f_JT=F,C"
+        ): [
+            _FakeResponse(
+                status_code=200,
+                text="""
+                <ul><li><div class="base-card">
+                  <a class="base-card__full-link" href="https://www.linkedin.com/jobs/view/12345"></a>
+                  <h3 class="base-search-card__title">Senior DevSecOps Engineer (Kubernetes)</h3>
+                  <h4 class="base-search-card__subtitle">CloudGuard Labs</h4>
+                  <span class="job-search-card__location">Remote</span>
+                </div></li></ul>
+                """,
+            )
+        ],
+        (
+            "linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+            "?keywords=DevSecOps&f_TPR=r86400&f_JT=I"
+        ): [
+            _FakeResponse(
+                status_code=200,
+                text="""
+                <ul><li><div class="base-card">
+                  <a class="base-card__full-link" href="https://www.linkedin.com/jobs/view/67890"></a>
+                  <h3 class="base-search-card__title">Cloud Security Intern (DevSecOps)</h3>
+                  <h4 class="base-search-card__subtitle">SecureStack Inc</h4>
+                  <span class="job-search-card__location">New York, NY</span>
+                </div></li></ul>
+                """,
+            )
+        ],
+        "remotive.com/api/remote-jobs": [
+            _FakeResponse(
+                status_code=200,
+                json_data={
+                    "jobs": [
+                        {
+                            "id": 701,
+                            "title": "Platform Engineer (Terraform & Kubernetes)",
+                            "company_name": "InfraFlow",
+                            "url": "https://remotive.com/remote-jobs/devops/701",
+                            "description": "Manage AWS IAM, Terraform, and GitHub Actions.",
+                            "tags": ["terraform", "kubernetes"],
+                            "publication_date": now.isoformat(),
+                        },
+                        {
+                            "id": 702,
+                            "title": "Graphic Designer",
+                            "company_name": "ArtCo",
+                            "url": "https://remotive.com/remote-jobs/design/702",
+                            "description": "Photoshop and Figma.",
+                            "tags": ["design"],
+                        },
+                    ]
+                },
+            )
+        ],
+        "boards-api.greenhouse.io/v1/boards/vanta/jobs": [
+            _FakeResponse(
+                status_code=200,
+                json_data={
+                    "jobs": [
+                        {
+                            "id": 501,
+                            "title": "Security Engineering Intern (SOC 2 & AWS)",
+                            "absolute_url": "https://boards.greenhouse.io/vanta/jobs/501",
+                            "content": "Work on Compliance Automation and AWS IAM.",
+                            "updated_at": now.isoformat(),
+                        }
+                    ]
+                },
+            )
+        ],
+        "api.ashbyhq.com/posting-api/job-board/sprinto": [
+            _FakeResponse(
+                status_code=200,
+                json_data={
+                    "jobs": [
+                        {
+                            "id": "ash-1",
+                            "title": "Staff Cloud Security Engineer",
+                            "jobUrl": "https://jobs.ashbyhq.com/sprinto/ash-1",
+                            "descriptionPlain": "Own SOC 2, Drata/Sprinto automation, and AWS.",
+                            "publishedAt": now.isoformat(),
+                        }
+                    ]
+                },
+            )
+        ],
+        "api.lever.co/v0/postings/fly": [
+            _FakeResponse(
+                status_code=200,
+                json_data=[
+                    {
+                        "id": "lev-1",
+                        "text": "Linux Kernel & eBPF Runtime Security Engineer",
+                        "hostedUrl": "https://jobs.lever.co/fly/lev-1",
+                        "descriptionPlain": "Container Sandbox, netns, nftables, and Go.",
+                        "createdAt": int(now.timestamp() * 1000),
+                    }
+                ],
+            )
+        ],
+        "lobste.rs/t/security,devops,linux,go,python.rss": [
+            _FakeResponse(
+                status_code=200,
+                text="""<?xml version="1.0" encoding="UTF-8"?>
+                <rss version="2.0"><channel>
+                  <item>
+                    <title>We are hiring a Kubernetes &amp; eBPF Security Engineer</title>
+                    <link>https://acme-infra.io/careers/ebpf</link>
+                    <description>Hiring full-time Go and eBPF runtime security role.</description>
+                  </item>
+                  <item>
+                    <title>How to configure nftables tutorial</title>
+                    <link>https://blog.example.com/nftables-guide</link>
+                    <description>A beginner guide to nftables.</description>
+                  </item>
+                </channel></rss>""",
+            )
+        ],
+    }
+
+    connector = StealthMarketplacesConnector(
+        proxy_url="",
+        session_factory=lambda **kw: _FakeStealthSession(routes, **kw),
+        keywords=("DevSecOps",),
+        keywords_per_run=1,
+        ats_slugs_per_provider=1,
+        jitter_range=(0.0, 0.0),
+    )
+    payloads = await connector.fetch_new(now - timedelta(days=1))
+
+    by_source: dict[str, list[Any]] = {}
+    for p in payloads:
+        by_source.setdefault(p.source_name, []).append(p)
+
+    # Upwork skipped when MARKETPLACE_PROXY_URL is empty
+    assert "upwork" not in by_source
+
+    assert by_source["codeur"][0].structured_data["opportunity_type"] == "freelance"
+    assert by_source["freelance_de"][0].structured_data["opportunity_type"] == "freelance"
+
+    li_tracks = {p.structured_data["opportunity_type"] for p in by_source["linkedin"]}
+    assert li_tracks == {"job", "internship"}
+
+    assert len(by_source["remotive"]) == 1
+    assert by_source["remotive"][0].company_name == "InfraFlow"
+
+    assert by_source["greenhouse"][0].structured_data["opportunity_type"] == "internship"
+    assert by_source["ashby"][0].structured_data["opportunity_type"] == "job"
+    assert by_source["lever"][0].structured_data["opportunity_type"] == "job"
+
+    assert len(by_source["lobsters"]) == 1
+    assert str(by_source["lobsters"][0].source_url) == "https://acme-infra.io/careers/ebpf"
+
+
+class _FakeResult:
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[Any]:
+        return self._rows
+
+
+class _FakeFeedSession:
+    def __init__(self, opp_rows: list[Any], sig_rows: list[Any], ev_rows: list[Any]) -> None:
+        self._opp_rows = opp_rows
+        self._sig_rows = sig_rows
+        self._ev_rows = ev_rows
+
+    async def execute(self, stmt: Any) -> _FakeResult:
+        sql = str(stmt)
+        if "FROM acquisition_channels" in sql:
+            return _FakeResult([("MARKETPLACE",), ("PARTNER_DIR",)])
+        if "FROM sources" in sql:
+            return _FakeResult([])
+        if "FROM signals" in sql:
+            return _FakeResult(self._sig_rows)
+        if "FROM evidence" in sql and "GROUP BY" not in sql:
+            return _FakeResult(self._ev_rows)
+        if "GROUP BY evidence.company_id" in sql or "GROUP BY outreach_messages" in sql:
+            return _FakeResult([])
+        return _FakeResult(self._opp_rows)
+
+
+@pytest.mark.asyncio
+async def test_feed_and_channels_exclude_cold_boutique_partner_directory() -> None:
+    """Verify /api/v1/opportunities and /channels exclude PARTNER_DIRECTORY Boutique rows."""
+    now = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)
+
+    cold_comp_id = uuid.uuid4()
+    cold_opp_id = uuid.uuid4()
+    cold_sig_id = uuid.uuid4()
+    cold_comp = Company(
+        id=cold_comp_id,
+        canonical_domain="coldboutique.io",
+        name="Cold Boutique vCISO",
+        tech_stack={"partner_boutique": True},
+        is_disqualified=False,
+    )
+    cold_opp = Opportunity(
+        id=cold_opp_id,
+        company_id=cold_comp_id,
+        state=OpportunityState.QUALIFIED_OPPORTUNITY,
+        priority_tier=PriorityTier.A,
+        total_score=90.0,
+        status=OpportunityStatus.SCORED,
+        created_at=now,
+        updated_at=now,
+    )
+    cold_sig = Signal(
+        id=cold_sig_id,
+        opportunity_id=cold_opp_id,
+        company_id=cold_comp_id,
+        signal_type="boutique_partner_listing",
+        signal_category=SignalCategory.ACTIVE_DEMAND,
+        detected_at=now,
+    )
+    cold_ev = (cold_sig_id, cold_comp_id, "https://coldboutique.io", {}, "partner_dir")
+
+    active_comp_id = uuid.uuid4()
+    active_opp_id = uuid.uuid4()
+    active_sig_id = uuid.uuid4()
+    active_comp = Company(
+        id=active_comp_id,
+        canonical_domain="unverified:upwork-1",
+        name="Active Upwork Lead",
+        tech_stack={},
+        is_disqualified=False,
+    )
+    active_opp = Opportunity(
+        id=active_opp_id,
+        company_id=active_comp_id,
+        state=OpportunityState.ACTIVE_SEEKER,
+        priority_tier=PriorityTier.A,
+        total_score=95.0,
+        status=OpportunityStatus.SCORED,
+        opportunity_type="freelance",
+        created_at=now,
+        updated_at=now,
+    )
+    active_sig = Signal(
+        id=active_sig_id,
+        opportunity_id=active_opp_id,
+        company_id=active_comp_id,
+        signal_type="freelance_marketplace_lead",
+        signal_category=SignalCategory.ACTIVE_DEMAND,
+        detected_at=now,
+    )
+    active_ev = (
+        active_sig_id,
+        active_comp_id,
+        "https://www.upwork.com/jobs/~1",
+        {"platform": "upwork"},
+        "upwork",
+    )
+
+    fake_db = _FakeFeedSession(
+        [(active_opp, active_comp, "MARKETPLACE"), (cold_opp, cold_comp, "PARTNER_DIR")],
+        [(active_sig, "upwork"), (cold_sig, "partner_dir")],
+        [active_ev, cold_ev],
+    )
+
+    async def _override_get_db() -> AsyncGenerator[_FakeFeedSession, None]:
+        yield fake_db
+
+    app.dependency_overrides[get_db] = _override_get_db
+    headers = {"X-Operator-Token": settings.OPERATOR_SECRET_KEY}
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            res = await client.get("/api/v1/opportunities", headers=headers)
+            assert res.status_code == 200
+            body = res.json()
+            assert body["total"] == 1
+            assert body["items"][0]["company"]["name"] == "Active Upwork Lead"
+            assert body["channel_counts"]["boutique"] == 0
+
+            ch_res = await client.get("/api/v1/opportunities/channels", headers=headers)
+            assert ch_res.status_code == 200
+            ch_body = ch_res.json()
+            assert ch_body["total"] == 1
+            assert ch_body["channel_counts"]["boutique"] == 0
+    finally:
+        app.dependency_overrides.clear()

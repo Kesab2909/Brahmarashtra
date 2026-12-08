@@ -21,6 +21,8 @@ class Settings(BaseSettings):
         "postgresql+asyncpg://brahmastra:brahmastra@localhost:55432/brahmastra"
     )
     GITHUB_TOKEN: str = ""
+    GITHUB_TOKENS: str = ""
+    MARKETPLACE_PROXY_URL: str = ""
     GEMINI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
     OPERATOR_SECRET_KEY: str = "dev-secret-key-change-me"

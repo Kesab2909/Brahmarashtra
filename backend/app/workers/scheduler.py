@@ -36,6 +36,7 @@ from app.connectors.launch_radar import LaunchRadarConnector
 from app.connectors.lobsters import LobstersConnector
 from app.connectors.marketplace_imap import MarketplaceImapConnector
 from app.connectors.partner_dir import PartnerDirConnector
+from app.connectors.stealth_marketplaces import StealthMarketplacesConnector
 from app.db.models import Company, JobQueue, JobStatus
 from app.db.seed import seed_registry
 from app.db.session import AsyncSessionLocal
@@ -74,6 +75,7 @@ _STATIC_CONNECTORS: dict[str, type[BaseConnector]] = {
     "startup_jobs": StartupJobsConnector,
     "foorilla": FoorillaConnector,
     "remoterocketship": RemoteRocketshipConnector,
+    "stealth_marketplaces": StealthMarketplacesConnector,
 }
 
 
@@ -248,6 +250,7 @@ _PUBLIC_BOARD_CONNECTORS: tuple[str, ...] = (
     "startup_jobs",
     "foorilla",
     "remoterocketship",
+    "stealth_marketplaces",
 )
 
 

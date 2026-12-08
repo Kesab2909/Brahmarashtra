@@ -1,7 +1,9 @@
 """GitHub Technical Intelligence connector for public workflow gaps and advisories."""
 
 import re
-from dataclasses import asdict
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -23,7 +25,7 @@ from app.pipeline.normalizer import (
     normalize_github_org,
 )
 from app.pipeline.yaml_analyzer import analyze_workflow_yaml
-from app.services.intent_filter import classify_intent
+from app.services.intent_filter import classify_intent, classify_payload
 
 GITHUB_API_BASE = "https://api.github.com"
 _USER_AGENT = "ProjectBrahmastra-EngineA/0.1 (passive-github-intel)"
@@ -86,6 +88,32 @@ DEFAULT_TRACK_B_REMEDIATION_QUERIES: tuple[tuple[str, str, str, str, str], ...] 
         "github_remediation_k8s_tf_pain",
         "GitHub K8s/GitOps Hardening",
         "AWS-CICD-Security-Baseline",
+    ),
+)
+
+DEFAULT_GRAPHQL_ISSUE_BATCHES: tuple[tuple[str, str], ...] = (
+    (
+        "cicd_supply_chain",
+        'is:issue is:open ("hiring" OR "freelance" OR "bounty" OR "audit" '
+        'OR "remediation" OR "hardening") ("OIDC" OR "GitHub Actions" OR "Zizmor" '
+        'OR "Checkov" OR "Trivy" OR "Gitleaks" OR "SHA Pinning")',
+    ),
+    (
+        "compliance_automation",
+        'is:issue is:open ("hiring" OR "freelance" OR "consultant" OR "vCISO" '
+        'OR "audit" OR "remediation") ("SOC 2" OR "Vanta" OR "Drata" OR "Sprinto")',
+    ),
+    (
+        "runtime_ebpf_sandbox",
+        'is:issue is:open ("hiring" OR "bounty" OR "freelance" OR "remediation" '
+        'OR "hardening" OR "intern") ("eBPF" OR "Linux Kernel" OR "Container Sandbox" '
+        'OR "netns" OR "nftables" OR "Prompt Injection Containment")',
+    ),
+    (
+        "cloud_infra_lang",
+        'is:issue is:open ("hiring" OR "freelance" OR "contractor" OR "bounty" '
+        'OR "audit" OR "internship") ("Kubernetes" OR "Terraform" OR "AWS IAM") '
+        '("Go" OR "Python")',
     ),
 )
 
@@ -439,6 +467,148 @@ def _extract_repo_full_name_from_issue(item: dict[str, Any]) -> str:
     return match.group(1) if match else ""
 
 
+@dataclass
+class _TokenBucket:
+    """Rate-limit state for a single GitHub PAT."""
+
+    token: str
+    core_remaining: int | None = 5000
+    core_reset_at: float = 0.0
+    search_remaining: int | None = 30
+    search_reset_at: float = 0.0
+    has_explicit_reset: bool = False
+    disabled: bool = False
+
+    def is_available(self, now: float, *, is_search: bool = False) -> bool:
+        if self.disabled:
+            return False
+        remaining = self.search_remaining if is_search else self.core_remaining
+        reset_at = self.search_reset_at if is_search else self.core_reset_at
+        if remaining is not None and remaining <= 0 and now < reset_at:
+            return False
+        return True
+
+
+class GitHubTokenPool:
+    """Round-robin GitHub PAT pool tracking x-ratelimit-remaining and x-ratelimit-reset."""
+
+    def __init__(self, tokens: Sequence[str] | None = None) -> None:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in tokens or ():
+            tok = (raw or "").strip()
+            if tok and tok not in seen:
+                seen.add(tok)
+                cleaned.append(tok)
+        self._buckets: list[_TokenBucket] = [_TokenBucket(token=t) for t in cleaned]
+        self._cursor: int = 0
+
+    @classmethod
+    def from_config(
+        cls,
+        *,
+        token: str | None = None,
+        tokens: Sequence[str] | str | None = None,
+    ) -> "GitHubTokenPool":
+        if tokens is not None:
+            raw_list = tokens.split(",") if isinstance(tokens, str) else list(tokens)
+            return cls(raw_list)
+        if token is not None:
+            return cls(token.split(","))
+        env_tokens = (getattr(settings, "GITHUB_TOKENS", "") or "").strip()
+        if env_tokens:
+            return cls(env_tokens.split(","))
+        env_single = (getattr(settings, "GITHUB_TOKEN", "") or "").strip()
+        return cls([env_single] if env_single else [])
+
+    @property
+    def tokens(self) -> list[str]:
+        return [b.token for b in self._buckets]
+
+    @property
+    def has_tokens(self) -> bool:
+        return bool(self._buckets)
+
+    @property
+    def primary_token(self) -> str:
+        return self._buckets[0].token if self._buckets else ""
+
+    def has_available(self, *, is_search: bool = False, now: float | None = None) -> bool:
+        ts = time.time() if now is None else now
+        return any(b.is_available(ts, is_search=is_search) for b in self._buckets)
+
+    def refresh_transient_limits(self) -> None:
+        """Reset tokens that hit a 403/429 without an explicit x-ratelimit-reset header."""
+        for bucket in self._buckets:
+            if not bucket.has_explicit_reset and not bucket.disabled:
+                bucket.core_remaining = 5000
+                bucket.search_remaining = 30
+
+    def next_token(self, *, is_search: bool = False, now: float | None = None) -> str | None:
+        if not self._buckets:
+            return None
+        ts = time.time() if now is None else now
+        total = len(self._buckets)
+        for offset in range(total):
+            idx = (self._cursor + offset) % total
+            bucket = self._buckets[idx]
+            if bucket.is_available(ts, is_search=is_search):
+                self._cursor = (idx + 1) % total
+                return bucket.token
+        return None
+
+    def record_response(
+        self,
+        token: str | None,
+        headers: Mapping[str, str],
+        status_code: int,
+        *,
+        is_search: bool = False,
+        now: float | None = None,
+    ) -> None:
+        if not token:
+            return
+        bucket = next((b for b in self._buckets if b.token == token), None)
+        if bucket is None:
+            return
+        ts = time.time() if now is None else now
+        if status_code == 401:
+            bucket.disabled = True
+            return
+
+        lower_headers = {str(k).lower(): str(v) for k, v in headers.items()}
+        rem_raw = lower_headers.get("x-ratelimit-remaining")
+        reset_raw = lower_headers.get("x-ratelimit-reset")
+        remaining: int | None = None
+        if rem_raw is not None:
+            try:
+                remaining = int(rem_raw)
+            except ValueError:
+                remaining = None
+        reset_at = ts + 60.0
+        has_explicit_reset = False
+        if reset_raw is not None:
+            try:
+                reset_at = float(reset_raw)
+                has_explicit_reset = True
+            except ValueError:
+                pass
+
+        if status_code in {403, 429} and remaining is None:
+            remaining = 0
+
+        if is_search:
+            if remaining is not None:
+                bucket.search_remaining = remaining
+                bucket.search_reset_at = reset_at
+                bucket.has_explicit_reset = has_explicit_reset
+        else:
+            if remaining is not None:
+                bucket.core_remaining = remaining
+                bucket.core_reset_at = reset_at
+                bucket.has_explicit_reset = has_explicit_reset
+
+
 class GitHubIntelConnector(BaseConnector):
     """Multi-signal GitHub Discovery Engine (Workflows, Hiring/Bounty Issues, B2B Pain)."""
 
@@ -454,8 +624,15 @@ class GitHubIntelConnector(BaseConnector):
         include_advisories: bool = True,
         queries: tuple[str, ...] | None = None,
         enable_lead_intel: bool = True,
+        tokens: Sequence[str] | str | None = None,
+        proxy_url: str | None = None,
     ) -> None:
-        self._token = settings.GITHUB_TOKEN if token is None else token
+        self._token_pool = GitHubTokenPool.from_config(token=token, tokens=tokens)
+        self._proxy_url = (
+            (getattr(settings, "MARKETPLACE_PROXY_URL", "") or "").strip()
+            if proxy_url is None
+            else proxy_url.strip()
+        )
         self._transport = transport
         self._timeout = timeout
         self._max_results_per_query = max_results_per_query
@@ -465,17 +642,68 @@ class GitHubIntelConnector(BaseConnector):
         self._etag_cache: dict[str, tuple[str, Any]] = {}
         self._last_cursor_at: datetime | None = None
 
-    def _build_headers(self, etag: str | None = None) -> dict[str, str]:
+    @property
+    def _token(self) -> str:
+        return self._token_pool.primary_token
+
+    @_token.setter
+    def _token(self, value: str) -> None:
+        self._token_pool = GitHubTokenPool([value] if value else [])
+
+    def _build_headers(
+        self,
+        etag: str | None = None,
+        token: str | None = None,
+    ) -> dict[str, str]:
         headers = {
             "User-Agent": _USER_AGENT,
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
         }
-        if self._token:
-            headers["Authorization"] = f"Bearer {self._token}"
+        chosen_token = self._token_pool.primary_token if token is None else token
+        if chosen_token:
+            headers["Authorization"] = f"Bearer {chosen_token}"
         if etag:
             headers["If-None-Match"] = etag
         return headers
+
+    async def _request_with_rotation(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        etag: str | None = None,
+        is_search: bool = False,
+    ) -> tuple[httpx.Response | None, bool]:
+        """Execute an HTTP request rotating across available PATs on 403/429."""
+        attempts = max(1, len(self._token_pool.tokens))
+        last_resp: httpx.Response | None = None
+        for _ in range(attempts):
+            token = self._token_pool.next_token(is_search=is_search)
+            if token is None and self._token_pool.has_tokens:
+                return last_resp, True
+            headers = self._build_headers(etag=etag, token=token or "")
+            if method == "POST":
+                resp = await client.post(url, json=json_body, headers=headers)
+            else:
+                resp = await client.get(url, params=params, headers=headers)
+            last_resp = resp
+            self._token_pool.record_response(
+                token, resp.headers, resp.status_code, is_search=is_search
+            )
+            if resp.status_code in {401, 403, 429} and self._token_pool.has_available(
+                is_search=is_search
+            ):
+                continue
+            rate_limited = resp.status_code in {401, 403, 429} or (
+                resp.headers.get("X-RateLimit-Remaining") == "0"
+                and not self._token_pool.has_available(is_search=is_search)
+            )
+            return resp, rate_limited
+        return last_resp, True
 
     async def _search_github_get(
         self,
@@ -483,15 +711,19 @@ class GitHubIntelConnector(BaseConnector):
         url: str,
         params: dict[str, Any],
     ) -> tuple[dict[str, Any] | None, bool]:
-        """Execute a GET request with ETag caching and polite rate-limit signaling.
-
-        Returns `(json_dict, rate_limited)`.
-        """
+        """Execute a GET request with ETag caching, token rotation, and rate-limit signaling."""
         cache_key = f"{url}?{sorted(params.items())}"
         cached_entry = self._etag_cache.get(cache_key)
-        headers = self._build_headers(etag=cached_entry[0] if cached_entry else None)
-
-        resp = await client.get(url, params=params, headers=headers)
+        resp, rate_limited = await self._request_with_rotation(
+            client,
+            "GET",
+            url,
+            params=params,
+            etag=cached_entry[0] if cached_entry else None,
+            is_search=True,
+        )
+        if resp is None:
+            return None, rate_limited
         if resp.status_code == 304 and cached_entry is not None:
             return cached_entry[1], False
         if resp.status_code in {401, 403, 429}:
@@ -504,8 +736,7 @@ class GitHubIntelConnector(BaseConnector):
             etag = resp.headers.get("ETag")
             if etag:
                 self._etag_cache[cache_key] = (etag, data)
-            remaining = resp.headers.get("X-RateLimit-Remaining")
-            return data, remaining == "0"
+            return data, rate_limited
         return None, False
 
     async def _fetch_repo_metadata(
@@ -516,8 +747,10 @@ class GitHubIntelConnector(BaseConnector):
     ) -> dict[str, Any] | None:
         if full_name in cache:
             return cache[full_name]
-        resp = await client.get(f"{GITHUB_API_BASE}/repos/{full_name}")
-        if resp.status_code != 200:
+        resp, _ = await self._request_with_rotation(
+            client, "GET", f"{GITHUB_API_BASE}/repos/{full_name}"
+        )
+        if resp is None or resp.status_code != 200:
             return None
         data = resp.json()
         if isinstance(data, dict):
@@ -535,8 +768,10 @@ class GitHubIntelConnector(BaseConnector):
             return None
         if login in cache:
             return cache[login]
-        resp = await client.get(f"{GITHUB_API_BASE}/users/{login}")
-        if resp.status_code != 200:
+        resp, _ = await self._request_with_rotation(
+            client, "GET", f"{GITHUB_API_BASE}/users/{login}"
+        )
+        if resp is None or resp.status_code != 200:
             cache[login] = None
             return None
         data = resp.json()
@@ -828,14 +1063,17 @@ class GitHubIntelConnector(BaseConnector):
             '("AWS" OR "Terraform" OR "Kubernetes" OR "Security" OR "DevOps")'
         )
         try:
-            resp = await client.post(
+            resp, _ = await self._request_with_rotation(
+                client,
+                "POST",
                 f"{GITHUB_API_BASE}/graphql",
-                json={
+                json_body={
                     "query": gql_query,
                     "variables": {"searchQuery": search_str, "first": min(cap, 15)},
                 },
+                is_search=True,
             )
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return []
             body = resp.json()
             nodes = (((body or {}).get("data") or {}).get("search") or {}).get("nodes") or []
@@ -1281,12 +1519,192 @@ class GitHubIntelConnector(BaseConnector):
 
         return payloads
 
+    async def _fetch_graphql_issue_batches(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        now: datetime,
+        cap: int,
+        seen_urls: set[str],
+        repo_cache: dict[str, dict[str, Any]],
+        user_cache: dict[str, dict[str, Any] | None],
+        contacts_cache: dict[str, list[dict[str, Any]]],
+    ) -> list[RawSignalPayload]:
+        """Batch GraphQL `search(type: ISSUE, first: 25)` across the core 40-keyword stack."""
+        if not self._token_pool.has_tokens or cap <= 0:
+            return []
+
+        gql_query = """
+        query($searchQuery: String!, $first: Int!) {
+          search(query: $searchQuery, type: ISSUE, first: $first) {
+            nodes {
+              ... on Issue {
+                id
+                number
+                title
+                url
+                bodyText
+                createdAt
+                author { login }
+                labels(first: 5) { nodes { name } }
+                repository {
+                  nameWithOwner
+                  isArchived
+                  isFork
+                  stargazerCount
+                  pushedAt
+                  owner { login }
+                }
+              }
+            }
+          }
+        }
+        """
+
+        results: list[RawSignalPayload] = []
+        for batch_name, search_str in DEFAULT_GRAPHQL_ISSUE_BATCHES:
+            if len(results) >= cap:
+                break
+            try:
+                resp, rate_limited = await self._request_with_rotation(
+                    client,
+                    "POST",
+                    f"{GITHUB_API_BASE}/graphql",
+                    json_body={
+                        "query": gql_query,
+                        "variables": {"searchQuery": search_str, "first": 25},
+                    },
+                    is_search=True,
+                )
+                if resp is None or resp.status_code != 200:
+                    if rate_limited:
+                        break
+                    continue
+                body = resp.json()
+                nodes = (((body or {}).get("data") or {}).get("search") or {}).get("nodes") or []
+            except (httpx.HTTPError, ValueError, TypeError):
+                continue
+
+            for node in nodes:
+                if len(results) >= cap or not isinstance(node, dict):
+                    break
+                html_url = str(node.get("url") or "").strip()
+                title = str(node.get("title") or "").strip()
+                repo_obj = node.get("repository") or {}
+                full_name = str(repo_obj.get("nameWithOwner") or "").strip()
+                if not html_url or not title or not full_name or html_url in seen_urls:
+                    continue
+                if repo_obj.get("isArchived") is True or repo_obj.get("isFork") is True:
+                    continue
+
+                author_stub = node.get("author") or {}
+                author_login = str(author_stub.get("login") or "").strip()
+                if author_login and self._is_bot_login(author_stub, author_login):
+                    continue
+
+                label_nodes = ((node.get("labels") or {}).get("nodes")) or []
+                label_names = [
+                    str(lbl.get("name") or "").strip()
+                    for lbl in label_nodes
+                    if isinstance(lbl, dict) and lbl.get("name")
+                ]
+                body_text = str(node.get("bodyText") or "").strip()
+                if _GENERIC_FEATURE_REQ_RE.match(title) and not any(
+                    k in f"{title} {' '.join(label_names)}".lower()
+                    for k in ("hiring", "bounty", "freelance", "contractor", "paid", "intern")
+                ):
+                    continue
+
+                owner_login = (
+                    str(((repo_obj.get("owner") or {}).get("login")) or "").strip()
+                    or full_name.split("/", 1)[0]
+                )
+                captured_at = _parse_gh_timestamp(node.get("createdAt")) or now
+                candidate = RawSignalPayload(
+                    source_name=self.source_name,
+                    external_id=f"gh_gql_issue:{batch_name}:{node.get('id') or html_url}",
+                    source_url=html_url,
+                    company_name=owner_login or full_name,
+                    domain_hint=None,
+                    github_org_hint=owner_login,
+                    signal_type="github_hiring_issue",
+                    signal_category=SignalCategory.ACTIVE_DEMAND,
+                    evidence_scope=EvidenceScope.PUBLIC_REPO_INDICATOR,
+                    raw_excerpt=f"[GITHUB GQL ISSUE] {title} ({full_name})"[:500],
+                    structured_data={
+                        "platform": "github",
+                        "channel": "github",
+                        "batch": batch_name,
+                        "repo_name": full_name,
+                        "repo_stars": int(repo_obj.get("stargazerCount") or 0),
+                        "issue_number": node.get("number"),
+                        "issue_title": title,
+                        "issue_body": body_text[:1200],
+                        "labels": label_names,
+                        "author": author_login,
+                        "has_github_issue_channel": True,
+                    },
+                    captured_at=captured_at,
+                )
+                classification = classify_payload(candidate)
+                if classification.is_rejected:
+                    continue
+
+                repo_meta = await self._fetch_repo_metadata(client, full_name, repo_cache)
+                owner_profile = await self._fetch_user_profile(client, owner_login, user_cache)
+                if owner_profile is not None and _is_non_icp_profile(owner_profile):
+                    continue
+
+                seen_urls.add(html_url)
+                github_org, domain_hint, company_display, country_code, org_profile, contacts = (
+                    await self._build_org_context(
+                        client,
+                        full_name=full_name,
+                        repo_meta=repo_meta,
+                        owner_login=owner_login,
+                        owner_profile=owner_profile,
+                        user_cache=user_cache,
+                        contacts_cache=contacts_cache,
+                        extra_user_stubs=[{"login": author_login}] if author_login else None,
+                    )
+                )
+                candidate.company_name = company_display
+                candidate.domain_hint = domain_hint
+                candidate.github_org_hint = github_org
+                candidate.signal_category = (
+                    SignalCategory.HIRING
+                    if classification.track in {"job", "internship"}
+                    else SignalCategory.ACTIVE_DEMAND
+                )
+                candidate.evidence_scope = (
+                    EvidenceScope.JOB_POST
+                    if classification.track in {"job", "internship"}
+                    else EvidenceScope.PUBLIC_REPO_INDICATOR
+                )
+                candidate.structured_data.update(
+                    {
+                        "opportunity_type": classification.track,
+                        "signal_reason": classification.signal_reason or "GitHub Issue Lead",
+                        "matched_stack": list(classification.matched_stack),
+                        "proof_of_work_angle": (
+                            classification.proof_angle or "AWS-CICD-Security-Baseline"
+                        ),
+                        "org_profile": org_profile,
+                        "contacts": contacts,
+                        **({"country_code": country_code} if country_code else {}),
+                    }
+                )
+                results.append(candidate)
+
+        return results
+
     async def fetch_new(
         self,
         since: datetime,
         limit: int = 25,
     ) -> list[RawSignalPayload]:
         """Search workflows, Track A hiring/bounty issues, Track B B2B pain, and advisories."""
+        self._token_pool.refresh_transient_limits()
         since_utc = since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)
         now = datetime.now(UTC)
 
@@ -1302,11 +1720,19 @@ class GitHubIntelConnector(BaseConnector):
         seen_files: set[str] = set()
         seen_urls: set[str] = set()
 
-        async with httpx.AsyncClient(
-            transport=self._transport,
-            timeout=self._timeout,
-            headers=self._build_headers(),
-        ) as client:
+        client_kwargs: dict[str, Any] = {
+            "transport": self._transport,
+            "timeout": self._timeout,
+            "headers": self._build_headers(),
+        }
+        if (
+            self._transport is None
+            and not self._token_pool.has_tokens
+            and self._proxy_url
+        ):
+            client_kwargs["proxy"] = self._proxy_url
+
+        async with httpx.AsyncClient(**client_kwargs) as client:
             if self._include_advisories:
                 advisory_payloads = await self._fetch_advisories(client, since_utc)
 
@@ -1540,6 +1966,19 @@ class GitHubIntelConnector(BaseConnector):
                             contacts_cache=contacts_cache,
                         )
                         payloads.extend(track_a_payloads)
+
+                    gql_cap = max(0, remaining - len(track_b_payloads) - len(payloads))
+                    if gql_cap > 0 and self._token_pool.has_tokens:
+                        gql_payloads = await self._fetch_graphql_issue_batches(
+                            client,
+                            now=now,
+                            cap=gql_cap,
+                            seen_urls=seen_urls,
+                            repo_cache=repo_cache,
+                            user_cache=user_cache,
+                            contacts_cache=contacts_cache,
+                        )
+                        payloads.extend(gql_payloads)
 
             if advisory_payloads:
                 payloads.extend(advisory_payloads)

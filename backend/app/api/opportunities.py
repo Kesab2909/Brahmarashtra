@@ -490,6 +490,20 @@ async def _load_configured_channel_labels(db: AsyncSession) -> dict[str, str]:
     )
 
 
+def _is_cold_partner_directory_row(
+    company: Company,
+    channel_code: str | None,
+    opp_signals: list[SignalOut],
+) -> bool:
+    """Return True for cold Boutique (PARTNER_DIRECTORY) directory rows excluded from /feed."""
+    if channel_code and channel_code.upper() == "PARTNER_DIR":
+        return True
+    if any(sig.signal_type == "boutique_partner_listing" for sig in opp_signals):
+        return True
+    tech_stack = company.tech_stack if isinstance(company.tech_stack, dict) else {}
+    return bool(tech_stack.get("partner_boutique"))
+
+
 def _resolve_opportunity_type(opp: Opportunity) -> str:
     raw = str(getattr(opp, "opportunity_type", "") or "").strip().lower()
     if raw in VALID_OPPORTUNITY_TRACKS:
@@ -597,6 +611,13 @@ async def list_opportunities(
     ).all()
 
     classifications, signals_by_opp = await _classify_opportunities(db, list(all_rows))
+    all_rows = [
+        (opp, comp, channel_code)
+        for opp, comp, channel_code in all_rows
+        if not _is_cold_partner_directory_row(
+            comp, channel_code, signals_by_opp.get(opp.id, [])
+        )
+    ]
 
     configured_labels = await _load_configured_channel_labels(db)
     channel_labels: dict[str, str] = dict(configured_labels)
@@ -748,6 +769,14 @@ async def list_opportunity_channels(
         stmt = stmt.where(flt)
 
     rows = list((await db.execute(stmt)).all())
+    classifications, signals_by_opp = await _classify_opportunities(db, rows)
+    rows = [
+        (opp, comp, channel_code)
+        for opp, comp, channel_code in rows
+        if not _is_cold_partner_directory_row(
+            comp, channel_code, signals_by_opp.get(opp.id, [])
+        )
+    ]
     track_counts = _compute_track_counts(rows)
     filtered_rows = (
         [r for r in rows if _resolve_opportunity_type(r[0]) == norm_track]
@@ -755,7 +784,6 @@ async def list_opportunity_channels(
         else rows
     )
 
-    classifications, _ = await _classify_opportunities(db, filtered_rows)
     configured_labels = await _load_configured_channel_labels(db)
     counts: dict[str, int] = {slug: 0 for slug in sorted(configured_labels.keys())}
     labels: dict[str, str] = dict(configured_labels)
