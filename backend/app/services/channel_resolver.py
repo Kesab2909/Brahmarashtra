@@ -81,6 +81,9 @@ KNOWN_CHANNEL_LABELS: dict[str, str] = {
     "serverfault": "Server Fault",
     "devto": "Dev.to",
     "producthunt": "Product Hunt",
+    "compliance_partners": "Compliance Partners",
+    "trust_center": "Trust Center",
+    "compliance_ecosystem": "Compliance Ecosystem",
 }
 
 _SOURCE_ALIASES: dict[str, str] = {

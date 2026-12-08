@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 
 from app.connectors.base import BaseConnector
+from app.connectors.compliance_ecosystem import ComplianceEcosystemConnector
 from app.connectors.crt_trust import CrtTrustConnector
 from app.connectors.funding_intel import FundingIntelConnector
 from app.connectors.github_advisories import GitHubAdvisoriesConnector
@@ -49,6 +50,7 @@ CONNECTOR_FACTORIES: dict[str, type[BaseConnector]] = {
     "himalayas": HimalayasConnector,
     "hiring_ats": HiringAtsConnector,
     "intent_communities": IntentCommunitiesConnector,
+    "compliance_ecosystem": ComplianceEcosystemConnector,
     "launch_radar": LaunchRadarConnector,
     "lobsters": LobstersConnector,
     "marketplace_imap": MarketplaceImapConnector,

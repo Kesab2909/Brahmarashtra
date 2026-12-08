@@ -136,6 +136,9 @@ INTENT_COMMUNITY_SIGNAL_TYPES: frozenset[str] = frozenset(
         "cloud_qa_troubleshooting",
         "security_review_intent",
         "producthunt_b2b_launch",
+        "trust_center_soc2_in_progress",
+        "recent_funding_cloud_trigger",
+        "vciso_contractor_role",
     }
 )
 

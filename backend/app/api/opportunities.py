@@ -494,11 +494,27 @@ def _is_cold_partner_directory_row(
     company: Company,
     channel_code: str | None,
     opp_signals: list[SignalOut],
+    *,
+    opp: Opportunity | None = None,
+    channel_slug: str | None = None,
 ) -> bool:
-    """Return True for cold Boutique (PARTNER_DIRECTORY) directory rows excluded from /feed."""
-    if channel_code and channel_code.upper() == "PARTNER_DIR":
+    """Return True for cold Boutique / PARTNER_DIRECTORY rows excluded from /feed."""
+    if channel_code and channel_code.upper() in {
+        "PARTNER_DIR",
+        "PARTNER_DIRECTORY",
+        "COMPLIANCE_PARTNERS",
+    }:
         return True
-    if any(sig.signal_type == "boutique_partner_listing" for sig in opp_signals):
+    if channel_slug == "compliance_partners":
+        return True
+    if opp is not None:
+        opp_type = str(getattr(opp, "opportunity_type", "") or "").strip().upper()
+        if opp_type == "PARTNER_DIRECTORY":
+            return True
+    if any(
+        sig.signal_type in {"boutique_partner_listing", "compliance_partner_directory"}
+        for sig in opp_signals
+    ):
         return True
     tech_stack = company.tech_stack if isinstance(company.tech_stack, dict) else {}
     return bool(tech_stack.get("partner_boutique"))
@@ -615,7 +631,11 @@ async def list_opportunities(
         (opp, comp, channel_code)
         for opp, comp, channel_code in all_rows
         if not _is_cold_partner_directory_row(
-            comp, channel_code, signals_by_opp.get(opp.id, [])
+            comp,
+            channel_code,
+            signals_by_opp.get(opp.id, []),
+            opp=opp,
+            channel_slug=classifications[opp.id][0],
         )
     ]
 
@@ -774,7 +794,11 @@ async def list_opportunity_channels(
         (opp, comp, channel_code)
         for opp, comp, channel_code in rows
         if not _is_cold_partner_directory_row(
-            comp, channel_code, signals_by_opp.get(opp.id, [])
+            comp,
+            channel_code,
+            signals_by_opp.get(opp.id, []),
+            opp=opp,
+            channel_slug=classifications[opp.id][0],
         )
     ]
     track_counts = _compute_track_counts(rows)

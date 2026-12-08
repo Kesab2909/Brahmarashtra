@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.connectors.base import BaseConnector
+from app.connectors.compliance_ecosystem import ComplianceEcosystemConnector
 from app.connectors.crt_trust import CrtTrustConnector
 from app.connectors.funding_intel import FundingIntelConnector
 from app.connectors.github_advisories import GitHubAdvisoriesConnector
@@ -78,6 +79,7 @@ _STATIC_CONNECTORS: dict[str, type[BaseConnector]] = {
     "remoterocketship": RemoteRocketshipConnector,
     "stealth_marketplaces": StealthMarketplacesConnector,
     "intent_communities": IntentCommunitiesConnector,
+    "compliance_ecosystem": ComplianceEcosystemConnector,
 }
 
 
@@ -254,6 +256,7 @@ _PUBLIC_BOARD_CONNECTORS: tuple[str, ...] = (
     "remoterocketship",
     "stealth_marketplaces",
     "intent_communities",
+    "compliance_ecosystem",
 )
 
 
