@@ -62,8 +62,13 @@ class _FakeStealthSession:
     async def __aexit__(self, *_args: Any) -> None:
         return None
 
-    async def get(self, url: str, headers: dict[str, str] | None = None) -> _FakeResponse:
-        self.calls.append(("GET", url, headers, None))
+    async def get(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        proxies: dict[str, str] | None = None,
+    ) -> _FakeResponse:
+        self.calls.append(("GET", url, headers, proxies))
         return self._dispatch(url)
 
     async def post(
@@ -71,8 +76,9 @@ class _FakeStealthSession:
         url: str,
         headers: dict[str, str] | None = None,
         json: Any = None,
+        proxies: dict[str, str] | None = None,
     ) -> _FakeResponse:
-        self.calls.append(("POST", url, headers, json))
+        self.calls.append(("POST", url, headers, {"json": json, "proxies": proxies}))
         return self._dispatch(url)
 
     def _dispatch(self, url: str) -> _FakeResponse:
@@ -469,3 +475,162 @@ async def test_feed_and_channels_exclude_cold_boutique_partner_directory() -> No
             assert ch_body["channel_counts"]["boutique"] == 0
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_unrestricted_free_proxy_pool_feeds_health_check_and_eviction() -> None:
+    """Verify multi-feed normalization, httpbin health-check filtering, and mark_bad()."""
+    from app.connectors.stealth_marketplaces import (
+        UnrestrictedFreeProxyPool,
+        normalize_proxy_line,
+    )
+
+    assert normalize_proxy_line("1.2.3.4:8080", "http") == "http://1.2.3.4:8080"
+    assert normalize_proxy_line("5.6.7.8:1080", "socks5") == "socks5://5.6.7.8:1080"
+    assert normalize_proxy_line("socks5://9.9.9.9:1080", "http") == "socks5://9.9.9.9:1080"
+    assert normalize_proxy_line("# comment", "http") is None
+    assert normalize_proxy_line("invalid-line", "http") is None
+
+    feed_responses = {
+        "proxifly/free-proxy-list@main/proxies/protocols/http": (
+            "10.0.0.1:8080\nhttp://10.0.0.2:3128\n"
+        ),
+        "proxifly/free-proxy-list@main/proxies/protocols/socks5": "10.0.0.3:1080\n",
+        "api.proxyscrape.com": "10.0.0.1:8080\n10.0.0.4:8888\n",
+        "TheSpeedX/PROXY-List": "10.0.0.5:8080\nbad-entry\n",
+    }
+    healthy_set = {"http://10.0.0.1:8080", "socks5://10.0.0.3:1080", "http://10.0.0.4:8888"}
+
+    class _PoolSession:
+        def __init__(self, *, proxies: dict[str, str] | None = None, **_kw: Any) -> None:
+            self._proxies = proxies
+
+        async def __aenter__(self) -> _PoolSession:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def get(self, url: str) -> _FakeResponse:
+            if "httpbin.org/ip" in url:
+                proxy = (self._proxies or {}).get("http", "")
+                if proxy in healthy_set:
+                    return _FakeResponse(status_code=200, text='{"origin": "1.2.3.4"}')
+                return _FakeResponse(status_code=502, text="bad gateway")
+            for key, body in feed_responses.items():
+                if key in url:
+                    return _FakeResponse(status_code=200, text=body)
+            return _FakeResponse(status_code=404, text="")
+
+    pool = UnrestrictedFreeProxyPool(
+        explicit_proxy_url="http://explicit:9000",
+        session_factory=lambda **kw: _PoolSession(**kw),
+        min_pool_size=3,
+        health_check_batch_size=25,
+    )
+    verified = await pool.refresh(force=True)
+    assert verified[0] == "http://explicit:9000"
+    assert set(verified[1:]) == healthy_set
+
+    # Evict explicit proxy via mark_bad and verify rotation continues with verified pool
+    pool.mark_bad("http://explicit:9000")
+    assert "http://explicit:9000" not in pool.verified_proxies
+    p1 = await pool.get_proxy()
+    p2 = await pool.get_proxy()
+    assert p1 in healthy_set
+    assert p2 in healthy_set
+    assert p1 != p2
+
+
+@pytest.mark.asyncio
+async def test_stealth_connector_rotates_free_proxy_on_403_and_429() -> None:
+    """Verify StealthMarketplacesConnector evicts 403/429 proxies and fails over cleanly."""
+    from app.connectors.stealth_marketplaces import UnrestrictedFreeProxyPool
+
+    now = datetime.now(UTC)
+    pool = UnrestrictedFreeProxyPool(explicit_proxy_url="http://p1:8080", min_pool_size=1)
+    pool._verified = ["http://p1:8080", "socks5://p2:1080", "http://p3:3128"]
+
+    proxies_used: list[str | None] = []
+
+    class _RotatingSession:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _RotatingSession:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def get(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            proxies: dict[str, str] | None = None,
+        ) -> _FakeResponse:
+            _ = headers
+            proxy = (proxies or {}).get("http")
+            proxies_used.append(proxy)
+            if "upwork.com/nx/search/jobs" in url:
+                if proxy == "http://p1:8080":
+                    return _FakeResponse(status_code=403, text="cf block")
+                if proxy == "socks5://p2:1080":
+                    return _FakeResponse(status_code=429, text="rate limit")
+                return _FakeResponse(
+                    status_code=200,
+                    text="<html></html>",
+                    cookies={"visitor_gql_token": "tok_free_proxy"},
+                )
+            return _FakeResponse(status_code=404, text="")
+
+        async def post(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            json: Any = None,
+            proxies: dict[str, str] | None = None,
+        ) -> _FakeResponse:
+            _ = (headers, json, proxies)
+            if "upwork.com/api/graphql/v1" in url:
+                return _FakeResponse(
+                    status_code=200,
+                    json_data={
+                        "data": {
+                            "marketplaceJobPostingsSearch": {
+                                "edges": [
+                                    {
+                                        "node": {
+                                            "id": "uw_free_1",
+                                            "ciphertext": "~01freeproxy",
+                                            "title": "DevSecOps Terraform & OIDC Specialist",
+                                            "description": "Need AWS OIDC and Terraform hardening.",
+                                            "publishedDateTime": now.isoformat(),
+                                            "skills": [{"name": "OIDC"}],
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                )
+            return _FakeResponse(status_code=404, text="")
+
+    connector = StealthMarketplacesConnector(
+        proxy_url="",
+        proxy_pool=pool,
+        session_factory=lambda **kw: _RotatingSession(**kw),
+        keywords=("AWS OIDC",),
+        keywords_per_run=1,
+        ats_slugs_per_provider=1,
+        jitter_range=(0.0, 0.0),
+        max_retries=3,
+    )
+    payloads = await connector.fetch_new(now - timedelta(days=1))
+
+    assert "http://p1:8080" not in pool.verified_proxies
+    assert "socks5://p2:1080" not in pool.verified_proxies
+    assert "http://p3:3128" in pool.verified_proxies
+    upwork_items = [p for p in payloads if p.source_name == "upwork"]
+    assert len(upwork_items) == 1
+    assert str(upwork_items[0].source_url) == "https://www.upwork.com/jobs/~01freeproxy"

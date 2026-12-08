@@ -6,12 +6,13 @@ import asyncio
 import logging
 import random
 import re
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
@@ -23,6 +24,27 @@ from app.pipeline.normalizer import is_aggregator_domain, normalize_domain
 from app.services.intent_filter import CORE_STACK_KEYWORDS, classify_payload
 
 logger = logging.getLogger(__name__)
+
+PROXY_FEEDS: tuple[tuple[str, str], ...] = (
+    (
+        "http",
+        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
+    ),
+    (
+        "socks5",
+        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
+    ),
+    (
+        "http",
+        "https://api.proxyscrape.com/v4/free-proxy-list/get"
+        "?request=displayproxies&protocol=http&timeout=5000&anonymity=elite,anonymous",
+    ),
+    (
+        "http",
+        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+    ),
+)
+PROXY_HEALTH_CHECK_URL = "https://httpbin.org/ip"
 
 CORE_SEARCH_KEYWORDS: tuple[str, ...] = (
     "AWS OIDC",
@@ -323,6 +345,205 @@ def _parse_dt(raw: Any, fallback: datetime) -> datetime:
     return fallback
 
 
+def normalize_proxy_line(line: str, default_scheme: str = "http") -> str | None:
+    """Normalize a raw proxy line into `http://ip:port` or `socks5://ip:port`."""
+    cleaned = (line or "").strip()
+    if not cleaned or cleaned.startswith("#"):
+        return None
+    if "://" not in cleaned:
+        cleaned = f"{default_scheme}://{cleaned}"
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or default_scheme).lower()
+    if scheme not in {"http", "https", "socks5", "socks5h"}:
+        return None
+    if scheme == "https":
+        scheme = "http"
+    elif scheme == "socks5h":
+        scheme = "socks5"
+    host = (parsed.hostname or "").strip()
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host or port is None or not (1 <= port <= 65535):
+        return None
+    return f"{scheme}://{host}:{port}"
+
+
+class UnrestrictedFreeProxyPool:
+    """Zero-signup auto-rotating HTTP/SOCKS5 proxy pool from public feeds."""
+
+    def __init__(
+        self,
+        *,
+        explicit_proxy_url: str = "",
+        session_factory: Callable[..., Any] | None = None,
+        feeds: Sequence[tuple[str, str]] = PROXY_FEEDS,
+        health_check_url: str = PROXY_HEALTH_CHECK_URL,
+        refresh_interval_seconds: float = 600.0,
+        min_pool_size: int = 3,
+        health_check_batch_size: int = 25,
+        health_check_timeout: float = 3.5,
+    ) -> None:
+        self._explicit_proxy_url = (explicit_proxy_url or "").strip()
+        self._session_factory = session_factory
+        self._feeds = tuple(feeds)
+        self._health_check_url = health_check_url
+        self._refresh_interval_seconds = refresh_interval_seconds
+        self._min_pool_size = max(1, min_pool_size)
+        self._health_check_batch_size = max(1, health_check_batch_size)
+        self._health_check_timeout = health_check_timeout
+        self._verified: list[str] = (
+            [self._explicit_proxy_url] if self._explicit_proxy_url else []
+        )
+        self._bad_proxies: set[str] = set()
+        self._cursor: int = 0
+        self._last_refreshed_at: float = (
+            time.monotonic() if self._explicit_proxy_url else 0.0
+        )
+        self._refresh_lock = asyncio.Lock()
+
+    @property
+    def verified_proxies(self) -> list[str]:
+        return list(self._verified)
+
+    def _make_session(
+        self,
+        *,
+        proxies: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        effective_timeout = self._health_check_timeout if timeout is None else timeout
+        if self._session_factory is not None:
+            return self._session_factory(
+                impersonate="chrome",
+                proxies=proxies,
+                timeout=effective_timeout,
+            )
+        return AsyncSession(
+            impersonate="chrome",
+            proxies=proxies,
+            timeout=effective_timeout,
+        )
+
+    async def _fetch_feed(self, session: Any, default_scheme: str, url: str) -> list[str]:
+        try:
+            resp = await session.get(url)
+        except Exception as exc:
+            logger.debug("Proxy feed fetch failed (%s): %s", url, exc)
+            return []
+        if not (200 <= getattr(resp, "status_code", 0) < 300):
+            return []
+        text = getattr(resp, "text", "") or ""
+        out: list[str] = []
+        for raw_line in text.splitlines():
+            norm = normalize_proxy_line(raw_line, default_scheme=default_scheme)
+            if norm is not None:
+                out.append(norm)
+        return out
+
+    async def fetch_candidates(self) -> list[str]:
+        """Fetch and normalize proxy candidates concurrently across all public feeds."""
+        async with self._make_session(proxies=None, timeout=10.0) as session:
+            feed_batches = await asyncio.gather(
+                *(self._fetch_feed(session, scheme, url) for scheme, url in self._feeds)
+            )
+        seen: set[str] = set()
+        candidates: list[str] = []
+        for batch in feed_batches:
+            for proxy in batch:
+                if proxy not in seen and proxy not in self._bad_proxies:
+                    seen.add(proxy)
+                    candidates.append(proxy)
+        random.shuffle(candidates)
+        return candidates
+
+    async def _check_single_proxy(self, proxy_url: str) -> str | None:
+        proxies = {"http": proxy_url, "https": proxy_url}
+        try:
+            async with self._make_session(
+                proxies=proxies, timeout=self._health_check_timeout
+            ) as session:
+                resp = await session.get(self._health_check_url)
+                if 200 <= getattr(resp, "status_code", 0) < 300:
+                    return proxy_url
+        except Exception:
+            return None
+        return None
+
+    async def health_check_batch(self, candidates: Sequence[str]) -> list[str]:
+        """Health-check a batch of proxy candidates concurrently against httpbin.org/ip."""
+        if not candidates:
+            return []
+        results = await asyncio.gather(
+            *(self._check_single_proxy(proxy) for proxy in candidates)
+        )
+        return [proxy for proxy in results if proxy is not None]
+
+    async def refresh(self, *, force: bool = False) -> list[str]:
+        """Refresh the live verified proxy pool when below threshold or TTL expired."""
+        async with self._refresh_lock:
+            now_mono = time.monotonic()
+            ttl_expired = (
+                self._last_refreshed_at == 0.0
+                or (now_mono - self._last_refreshed_at) >= self._refresh_interval_seconds
+            )
+            if not force and len(self._verified) >= self._min_pool_size and not ttl_expired:
+                return list(self._verified)
+
+            verified: list[str] = []
+            if self._explicit_proxy_url and self._explicit_proxy_url not in self._bad_proxies:
+                verified.append(self._explicit_proxy_url)
+
+            candidates = await self.fetch_candidates()
+            batch_size = self._health_check_batch_size
+            for start in range(0, len(candidates), batch_size):
+                batch = candidates[start : start + batch_size]
+                healthy = await self.health_check_batch(batch)
+                for proxy in healthy:
+                    if proxy not in verified:
+                        verified.append(proxy)
+                if len(verified) >= self._min_pool_size:
+                    break
+
+            self._verified = verified
+            self._cursor = 0
+            self._last_refreshed_at = time.monotonic()
+            return list(self._verified)
+
+    async def get_proxy(self) -> str | None:
+        """Return the next verified proxy, auto-refreshing if pool drops below 3 or 10m TTL."""
+        now_mono = time.monotonic()
+        ttl_expired = (
+            self._last_refreshed_at == 0.0
+            or (now_mono - self._last_refreshed_at) >= self._refresh_interval_seconds
+        )
+        if not self._verified or (
+            len(self._verified) < self._min_pool_size and not self._explicit_proxy_url
+        ) or ttl_expired:
+            await self.refresh()
+        if not self._verified:
+            return None
+        proxy = self._verified[self._cursor % len(self._verified)]
+        self._cursor = (self._cursor + 1) % len(self._verified)
+        return proxy
+
+    def mark_bad(self, proxy_url: str | None) -> None:
+        """Immediately evict a failing/blocked proxy IP from the verified pool."""
+        if not proxy_url:
+            return
+        self._bad_proxies.add(proxy_url)
+        if proxy_url in self._verified:
+            removed_idx = self._verified.index(proxy_url)
+            self._verified.pop(removed_idx)
+            if removed_idx < self._cursor:
+                self._cursor = max(0, self._cursor - 1)
+        if self._verified:
+            self._cursor %= len(self._verified)
+        else:
+            self._cursor = 0
+
+
 class StealthMarketplacesConnector(BaseConnector):
     """Automated zero-email proxy + curl_cffi stealth search across all platforms."""
 
@@ -333,6 +554,7 @@ class StealthMarketplacesConnector(BaseConnector):
         self,
         *,
         proxy_url: str | None = None,
+        proxy_pool: UnrestrictedFreeProxyPool | None = None,
         session_factory: Callable[..., Any] | None = None,
         keywords: Sequence[str] = CORE_SEARCH_KEYWORDS,
         keywords_per_run: int = 4,
@@ -347,6 +569,10 @@ class StealthMarketplacesConnector(BaseConnector):
             else proxy_url.strip()
         )
         self._session_factory = session_factory
+        self._proxy_pool = proxy_pool or UnrestrictedFreeProxyPool(
+            explicit_proxy_url=self._proxy_url,
+            session_factory=session_factory,
+        )
         self._keywords = tuple(keywords)
         self._keywords_per_run = max(1, keywords_per_run)
         self._ats_slugs_per_provider = max(1, ats_slugs_per_provider)
@@ -382,22 +608,41 @@ class StealthMarketplacesConnector(BaseConnector):
         headers: dict[str, str] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> Any | None:
-        """Execute a curl_cffi request with randomized 2-4s jitter and 403/429 retry."""
+        """Execute a curl_cffi request with proxy rotation, jitter, and 403/429 failover."""
         for attempt in range(self._max_retries + 1):
             if attempt > 0:
                 await self._jitter()
+            proxy = await self._proxy_pool.get_proxy()
+            req_proxies = {"http": proxy, "https": proxy} if proxy else None
             try:
                 if method == "POST":
-                    resp = await session.post(url, headers=headers, json=json_body)
+                    resp = await session.post(
+                        url,
+                        headers=headers,
+                        json=json_body,
+                        **({"proxies": req_proxies} if req_proxies else {}),
+                    )
                 else:
-                    resp = await session.get(url, headers=headers)
+                    resp = await session.get(
+                        url,
+                        headers=headers,
+                        **({"proxies": req_proxies} if req_proxies else {}),
+                    )
             except Exception as exc:
-                logger.debug("Stealth request error (%s %s): %s", method, url, exc)
+                logger.debug("Stealth request error (%s %s via %s): %s", method, url, proxy, exc)
+                self._proxy_pool.mark_bad(proxy)
                 continue
 
             status_code = getattr(resp, "status_code", 0)
             if status_code in {403, 429}:
-                logger.debug("Stealth %s on %s (attempt %d)", status_code, url, attempt + 1)
+                logger.debug(
+                    "Stealth %s on %s via %s (attempt %d)",
+                    status_code,
+                    url,
+                    proxy,
+                    attempt + 1,
+                )
+                self._proxy_pool.mark_bad(proxy)
                 continue
             if 200 <= status_code < 300:
                 return resp
@@ -427,10 +672,7 @@ class StealthMarketplacesConnector(BaseConnector):
         keywords: Sequence[str],
         now: datetime,
     ) -> list[RawSignalPayload]:
-        """Fetch Upwork jobs via visitor_gql_token + GraphQL when MARKETPLACE_PROXY_URL is set."""
-        if not self._proxy_url:
-            return []
-
+        """Fetch Upwork jobs via visitor_gql_token + GraphQL using rotating proxy pool."""
         init_resp = await self._stealth_request(
             session, "GET", "https://www.upwork.com/nx/search/jobs/?q=aws"
         )
